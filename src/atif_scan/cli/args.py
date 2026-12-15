@@ -140,6 +140,12 @@ def _input_arguments(parser: argparse.ArgumentParser) -> None:
 
 def _check_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
+        "--scan-jobs",
+        type=int,
+        metavar="N",
+        help="parallel local scan processes (default: up to 4 CPUs; 1 for serial scans)",
+    )
+    parser.add_argument(
         "--rules",
         type=Path,
         action="append",
@@ -363,6 +369,8 @@ CITE_AWARENESS = (
 
 
 def _check_combinations(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.scan_jobs is not None and args.scan_jobs < 1:
+        parser.error("--scan-jobs must be at least 1")
     if args.cite_awareness:
         # A new list: with no --cite-check, args.cite_check is the parser's default object.
         args.cite_check = [*args.cite_check, *CITE_AWARENESS]

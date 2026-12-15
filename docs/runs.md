@@ -114,7 +114,20 @@ atif-scan ~/.cache/atif-scan/hf/buckets/org/runs/job           # or scan the cop
 | `--sync-dir DIR` | where copies live (default `$ATIF_SCAN_SYNC_DIR`, else the [atif-scan home](#local-data-atif_scan_home)), laid out as `hf/<path>/` and `harbor/<job id>/` |
 | `--refresh` | re-download synced files even if present |
 | `--jobs N` | parallel downloads (default 16) |
+| `--scan-jobs N` | maximum processes for local scans (default up to 4 CPUs; `1` runs serially) |
 | `--no-cache` / `--cache DIR` | disable or relocate the per-trace result cache (default `<sync dir>/results`) |
+
+The scanner distributes **trajectories**, not individual checks, across processes.
+It checks the result cache first. By default it starts workers for four or more
+uncached local traces; an explicit `--scan-jobs N` above 1 starts them for two or
+more. Results stay in input order. Each worker can hold a large trace in memory,
+so lower the count on memory-constrained machines. For example, on a machine with
+spare CPU and memory, try `atif-scan JOB --scan-jobs 8`.
+
+Streamed inputs and trials without files stay in the parent. Scans with `--plugin`,
+`--image-model` or `--answers` stay serial to keep plugin state, model calls and
+private answer data in one process. Automatically selected packs and JSON rules
+work in parallel. If a worker process dies, unfinished trials are retried serially.
 
 ### Local data (`ATIF_SCAN_HOME`)
 

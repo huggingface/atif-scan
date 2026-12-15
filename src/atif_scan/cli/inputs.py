@@ -8,7 +8,7 @@ import json
 import os
 import re
 import sys
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -19,7 +19,7 @@ from ..data.facts import trial_task
 from ..data.loader import TraceError
 from ..detectors import builtin_detectors
 from ..detectors.priming import builtin_allowances
-from ..packs import recognise, tasks_needed, untruncated_task
+from ..packs import BUNDLED, recognise, tasks_needed, untruncated_task
 from ..packs.reference import ENV as PACK_ENV
 from ..policy import load_rules
 from ..sources.harbor.files import trial_result
@@ -286,8 +286,30 @@ def task_for(source: Source, args: argparse.Namespace) -> str | None:
     return trial_task(args.task, source.meta, inferred)
 
 
+@dataclass(frozen=True)
+class CheckPlan:
+    """Rebuild built-ins in a fresh process (detectors contain non-picklable closures).
+    Pack selection and policy file reads happen only once, in the parent.
+    """
+
+    packs: tuple[str, ...]
+    policy: tuple[Rule | Allowance, ...]
+
+    def checks(self, plugins: Sequence[str] = ()) -> list[Check]:
+        checks: list[Check] = [*builtin_detectors(), *access_rules(), *builtin_allowances()]
+        for pack in BUNDLED:
+            if pack.name in self.packs:
+                checks.extend(pack.load())
+        for plugin in plugins:
+            module, separator, factory = plugin.partition(":")
+            if not separator or not module or not factory:
+                raise ValueError("invalid_plugin_reference")
+            checks.extend(getattr(importlib.import_module(module), factory)())
+        checks.extend(self.policy)
+        return checks
+
+
 def load_checks(args: argparse.Namespace, records: list[Record] | None = None) -> list[Check]:
-    checks: list[Check] = [*builtin_detectors(), *access_rules(), *builtin_allowances()]
     args.packs_loaded = []
     if args.packs == "auto" and records is not None:
         # The recorded task (Hub, result.json) when it wasn't given: small capped reads,
@@ -300,13 +322,10 @@ def load_checks(args: argparse.Namespace, records: list[Record] | None = None) -
         ]
         for pack, reason in recognise(args.runs, tasks):
             if pack.plugin not in args.plugin:  # named explicitly: loaded below
-                checks.extend(pack.load())
                 args.packs_loaded.append({"pack": pack.name, "reason": reason})
-    for plugin in args.plugin:
-        module, separator, factory = plugin.partition(":")
-        if not separator or not module or not factory:
-            raise ValueError("invalid_plugin_reference")
-        checks.extend(getattr(importlib.import_module(module), factory)())
-    for rules in args.rules:
-        checks.extend(load_rules(json.loads(rules.read_text())))
-    return checks
+    plan = CheckPlan(
+        tuple(p["pack"] for p in args.packs_loaded),
+        tuple(check for path in args.rules for check in load_rules(json.loads(path.read_text()))),
+    )
+    args.check_plan = plan
+    return plan.checks(args.plugin)

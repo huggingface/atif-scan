@@ -50,6 +50,19 @@ For a run, the default text view is the **brief**: one screen covering coverage,
 single trace gets the per-check **detail** view. Remote inputs are mirrored privately to
 the atif-scan home (`~/.cache/atif-scan`), so rescans only fetch what changed.
 
+For larger runs, `--jobs` controls downloads (default 16) and `--scan-jobs` controls
+how many local trajectories are checked in parallel. The scanner checks the cache
+first and keeps results in input order.
+
+```bash
+atif-scan JOB                 # automatic: up to 4 processes for 4+ uncached traces
+atif-scan JOB --scan-jobs 8   # use more CPUs if you have memory to spare
+atif-scan JOB --scan-jobs 1   # scan serially
+```
+
+Scans with `--plugin`, `--image-model` or `--answers` stay serial. See
+[local copies and scanning](docs/runs.md#local-copies-sync) for details.
+
 Then, as needed:
 
 ```bash
