@@ -115,6 +115,22 @@ def _no_details() -> Doc:
 
 
 @dataclass(frozen=True)
+class LocalTrace:
+    """A file loader that can be sent to a scan worker without a listing or client."""
+
+    path: Path
+    sync_failed: bool = False
+    harbor_download: bool = False
+
+    def __call__(self) -> Trace:
+        if self.sync_failed:
+            raise TraceError("sync_failed")
+        if self.harbor_download and not self.path.is_file():
+            raise TraceError("no_trajectory_downloaded")
+        return load_trace(self.path)
+
+
+@dataclass(frozen=True)
 class Source:
     # Report label. Relative to the scanned root for expanded inputs, else `input-NNNN`.
     label: str
@@ -275,7 +291,7 @@ def _list_local(value: str) -> Listing:
     if root.is_file():
         entry = Entry("", root.stat().st_size)
         return Listing(
-            False, False, (entry,), lambda _: lambda: load_trace(root), local_path=lambda _: root
+            False, False, (entry,), lambda _: LocalTrace(root), local_path=lambda _: root
         )
     if not root.is_dir():
         raise SourceError("path_not_found")
@@ -331,7 +347,7 @@ def _local_tree(root: Path) -> Listing:
     synced_loaders, failed_paths = tree.synced_loaders, tree.failed_paths
 
     def opener(entry: Entry) -> Callable[[], Trace]:
-        return synced_loaders.get(entry.path) or (lambda: load_trace(root / entry.path))
+        return synced_loaders.get(entry.path) or LocalTrace(root / entry.path)
 
     def read(relative: str, limit: int = REWARD_BYTES) -> bytes:
         if relative in failed_paths:
@@ -532,12 +548,7 @@ def _synced(root: Path, single: str | None = None) -> tuple[Listing, Callable[[E
         return root / (single or entry.path)
 
     def opener(entry: Entry) -> Callable[[], Trace]:
-        def load() -> Trace:
-            if entry.failed:
-                raise TraceError("sync_failed")
-            return load_trace(local(entry))
-
-        return load
+        return LocalTrace(local(entry), sync_failed=entry.failed)
 
     def read(relative: str, limit: int = REWARD_BYTES) -> bytes:
         if files[relative]["failed"]:
@@ -567,7 +578,7 @@ def file_source(label: str, location: str, fs: RemoteFS | None = None) -> Source
 
 
 def _local_file_source(label: str, path: Path) -> Source:
-    source = Source(label, lambda: load_trace(path), local=path)
+    source = Source(label, LocalTrace(path), local=path)
     if path.name not in {"atif.json", "trajectory.json"} or not path.parent.is_dir():
         return source
     root = path.parent

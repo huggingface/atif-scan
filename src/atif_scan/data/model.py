@@ -445,11 +445,16 @@ class Trace:
         """Reasoning tokens were reported but no reasoning text was recorded."""
         return self.reasoning_exposure == "withheld"
 
+    @cached_property
+    def _agent_surfaces(self) -> tuple[Surface, ...]:
+        """Share immutable surfaces and locators across detectors for this trace only."""
+        return tuple(
+            surface for step in self.steps if step.authored for surface in step.authored_surfaces()
+        )
+
     def agent_surfaces(self) -> Iterator[Surface]:
-        """Never recursively walks a step: observations and prompt text stay separate."""
-        for step in self.steps:
-            if step.authored:
-                yield from step.authored_surfaces()
+        """Each caller gets a fresh iterator; observations and prompt text stay separate."""
+        return iter(self._agent_surfaces)
 
     def agent_calls(self) -> Iterator[tuple[Step, ToolCall]]:
         for step in self.steps:

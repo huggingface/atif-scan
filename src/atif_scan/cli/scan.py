@@ -3,10 +3,16 @@ write review bundles."""
 
 from __future__ import annotations
 
+import multiprocessing
+import os
 import re
 import sys
-from dataclasses import dataclass, replace
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
+from dataclasses import dataclass, field, replace
+from functools import cache
 from importlib.metadata import version
+from itertools import chain, islice
 from typing import TYPE_CHECKING
 
 from ..browser.answers import answer_rows
@@ -30,16 +36,18 @@ from ..sources.harbor.runs import submission_near
 from ..sources.inputs import (
     NO_TRAJECTORY,
     NO_TRAJECTORY_ERRORED,
+    LocalTrace,
     Source,
     SourceError,
 )
 from .emit import emit
 from .images import ImageChecker, available, notice
-from .inputs import Record, inputs, load_checks, status_line
+from .inputs import CheckPlan, Record, inputs, load_checks, status_line
 
 if TYPE_CHECKING:
     import argparse
-    from collections.abc import Mapping
+    from collections.abc import Iterator
+    from concurrent.futures import Future
 
     from ..data.jsonval import Doc
     from ..data.model import Trace
@@ -120,6 +128,43 @@ def scanned_item(
 
 
 @dataclass
+class _Pending:
+    source: Source
+    context: Context
+    recorded: Doc
+    key: str | None
+
+
+@dataclass
+class _Evaluated:
+    scan: Doc
+    traced: Doc
+    # Opt-in annotations and excerpts: returned separately, never written to the cache.
+    extras: Doc = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _Workers:
+    count: int
+    minimum: int
+    plan: CheckPlan
+    cite: Severity | None
+    cite_checks: tuple[str, ...]
+    highlights: bool
+
+
+def _worker_count(args: argparse.Namespace) -> int:
+    # Plugins may depend on process-local state. Image calls and private answer
+    # annotations also belong to the parent.
+    if args.plugin or args.image_model or args.answers:
+        return 1
+    if args.scan_jobs is not None:
+        return int(args.scan_jobs)
+    available = int(getattr(os, "process_cpu_count", os.cpu_count)() or 1)
+    return min(4, available)
+
+
+@dataclass
 class Scanner:
     """Scans one input at a time into a report item: cached trace results where the
     cache allows, run facts always read fresh (see `facts`)."""
@@ -132,6 +177,7 @@ class Scanner:
     cite_checks: tuple[str, ...] = ()  # --cite-check globs; empty cites every check
     images: ImageChecker | None = None  # --image-model
     highlights: bool = False  # --highlights: masked excerpts of interesting moments
+    workers: _Workers | None = None
 
     @classmethod
     def for_args(cls, args: argparse.Namespace, engine: Engine) -> Scanner:
@@ -149,12 +195,22 @@ class Scanner:
         ):
             directory = args.cache or args.sync_root / "results"
             cache = ResultCache(directory, version("atif-scan"), checks_signature(engine))
-        return cls(
+        scanner = cls(
             engine, args.task, cache, answers, cite, tuple(args.cite_check), images, highlights
         )
+        if (count := _worker_count(args)) > 1:
+            minimum = 4 if args.scan_jobs is None else 2
+            scanner.workers = _Workers(
+                count, minimum, args.check_plan, cite, scanner.cite_checks, highlights
+            )
+        return scanner
 
     def item(self, source: Source, context: Context) -> Doc:
-        item = self._item(source, context)
+        prepared = self.prepare(source, context)
+        return self.complete(prepared) if isinstance(prepared, _Pending) else prepared
+
+    @staticmethod
+    def _decorate(source: Source, item: Doc) -> Doc:
         if item.get("compacted"):
             # Companion artifacts change independently of trajectory-result caches.
             item["history_archive"] = history_counts(source.local)
@@ -163,7 +219,7 @@ class Scanner:
             item["selection"] = dict(source.selection)
         return item
 
-    def _item(self, source: Source, context: Context) -> Doc:
+    def prepare(self, source: Source, context: Context) -> Doc | _Pending:
         listed, result = source.meta, source.details()
         recorded = recorded_facts(listed, result)
         context = Context(
@@ -176,12 +232,22 @@ class Scanner:
         key = self.cache.key(fingerprint, context) if self.cache and fingerprint else None
         cached = self.cache.get(key) if self.cache and key else None
         if cached is not None and cached.get("input_id") == source.label:
-            return assemble(cached["scan"], run_facts(recorded, cached["trace_facts"]))
-        return self._scan(source, context, recorded, key)
+            item = assemble(cached["scan"], run_facts(recorded, cached["trace_facts"]))
+            return self._decorate(source, item)
+        return _Pending(source, context, recorded, key)
 
-    def _scan(
-        self, source: Source, context: Context, recorded: Mapping[str, object], key: str | None
-    ) -> Doc:
+    def complete(self, job: _Pending, result: _Evaluated | None = None) -> Doc:
+        result = result or self.evaluate(job.source, job.context)
+        if self.cache is not None and job.key is not None:
+            self.cache.put(
+                job.key,
+                {"input_id": job.source.label, "scan": result.scan, "trace_facts": result.traced},
+            )
+        item = assemble(result.scan, run_facts(job.recorded, result.traced))
+        item.update(result.extras)
+        return self._decorate(job.source, item)
+
+    def evaluate(self, source: Source, context: Context) -> _Evaluated:
         trace, error = _load(source)
         # Reported as partial when part of the session isn't recorded (Engine applies
         # the same rule itself).
@@ -196,16 +262,12 @@ class Scanner:
         scanned = scanned_item(source, trace, error, context, assessments)
         if image_checks:
             scanned["image_checks"] = image_checks  # counts only
-        traced = trace_facts(trace)
-        if self.cache is not None and key is not None:
-            # Only trace-derived data: result.json / Hub facts are merged fresh.
-            self.cache.put(key, {"input_id": source.label, "scan": scanned, "trace_facts": traced})
-        item = assemble(scanned, run_facts(recorded, traced))
+        result = _Evaluated(scanned, trace_facts(trace))
         if self.answers is not None:
-            item["answers"] = self.answers.annotate(source.label, trace, source.local)
+            result.extras["answers"] = self.answers.annotate(source.label, trace, source.local)
         if trace is not None:
-            self._trace_text(item, trace, assessments)
-        return item
+            self._trace_text(result.extras, trace, assessments)
+        return result
 
     def _trace_text(self, item: Doc, trace: Trace, assessments: tuple[Assessment, ...]) -> None:
         """The opt-in fields that carry trace text: --cite (the only report field that
@@ -217,24 +279,113 @@ class Scanner:
             item["answer_moments"] = answer_moments(trace, answer_rows(item))
 
 
+@cache
+def _worker_scanner(workers: _Workers) -> Scanner:
+    """Build the selected checks just once in each process."""
+    return Scanner(
+        Engine(workers.plan.checks()),
+        None,
+        cite=workers.cite,
+        cite_checks=workers.cite_checks,
+        highlights=workers.highlights,
+    )
+
+
+def _evaluate_local(
+    workers: _Workers, label: str, load: LocalTrace, context: Context
+) -> _Evaluated:
+    """Worker entry point. No source callbacks, remote clients or cache in the pool."""
+    return _worker_scanner(workers).evaluate(Source(label, load, local=load.path), context)
+
+
+@dataclass
+class _Batch:
+    scanner: Scanner
+    records: list[Record]
+    progress: bool
+    items: dict[int, Doc] = field(default_factory=dict)
+
+    def _store(self, index: int, item: Doc) -> None:
+        self.items[index] = item
+        if self.progress:
+            status_line(f"scanning {len(self.items)}/{len(self.records)}")
+
+    def _misses(self) -> Iterator[tuple[int, _Pending, LocalTrace]]:
+        for index, (source, context) in enumerate(self.records):
+            prepared = self.scanner.prepare(source, context)
+            if not isinstance(prepared, _Pending):
+                self._store(index, prepared)
+            elif isinstance(source.load, LocalTrace):
+                yield index, prepared, source.load
+            else:
+                # Streaming sources and evidence-only trials keep their original loaders.
+                self._store(index, self.scanner.complete(prepared))
+
+    def _collect(self, pending: dict[Future[_Evaluated], tuple[int, _Pending]]) -> None:
+        done, _ = wait(pending, return_when=FIRST_COMPLETED)
+        for future in done:
+            index, job = pending.pop(future)
+            self._store(index, self.scanner.complete(job, future.result()))
+
+    def _parallel(self, workers: _Workers) -> None:
+        misses = self._misses()
+        first = list(islice(misses, workers.minimum))
+        if len(first) < workers.minimum:
+            for index, job, _ in first:
+                self._store(index, self.scanner.complete(job))
+            return
+
+        # Spawn rather than fork after threaded downloads. Keep at most two jobs per
+        # worker in flight: contexts can include large patches, and runtimes vary widely.
+        count = min(workers.count, len(self.records) - len(self.items))
+        pending: dict[Future[_Evaluated], tuple[int, _Pending]] = {}
+        with ProcessPoolExecutor(count, mp_context=multiprocessing.get_context("spawn")) as pool:
+            for index, job, load in chain(first, misses):
+                # Context's empty immutable image mapping isn't picklable.
+                context = replace(job.context, images={})
+                future = pool.submit(_evaluate_local, workers, job.source.label, load, context)
+                pending[future] = index, job
+                if len(pending) >= 2 * count:
+                    self._collect(pending)
+            while pending:
+                self._collect(pending)
+
+    def _scan(self) -> None:
+        if self.scanner.workers is not None:
+            try:
+                self._parallel(self.scanner.workers)
+                return
+            except (BrokenProcessPool, OSError):
+                print(
+                    "atif-scan: scan workers unavailable; continuing serially",
+                    file=sys.stderr,
+                )
+        # Keep completed results if the pool failed; never drop a trial.
+        for index, record in enumerate(self.records):
+            if index not in self.items:
+                self._store(index, self.scanner.item(*record))
+
+    def run(self) -> list[Doc]:
+        if self.progress:
+            status_line(f"scanning 0/{len(self.records)}")
+        self._scan()
+        if self.progress:
+            print("\r\033[K", end="", file=sys.stderr)
+        return [self.items[i] for i in range(len(self.records))]
+
+
 def _scan_all(
     scanner: Scanner, records: list[Record], threshold: Severity | None
 ) -> tuple[list[Doc], bool, bool]:
     """(report items, any invalid input, any finding at/above `threshold`)."""
-    output = []
-    invalid = failed = False
     progress = sys.stderr.isatty() and len(records) > 1
-    for number, (source, context) in enumerate(records, 1):
-        if progress:
-            status_line(f"scanning {number}/{len(records)}")
-        item = scanner.item(source, context)
-        output.append(item)
+    output = _Batch(scanner, records, progress).run()
+    invalid = failed = False
+    for item in output:
         if not counted(item):
             continue  # replaced trials are evidence: they don't fail the scan
         bad, fail = outcome(item, threshold)
         invalid, failed = invalid or bad, failed or fail
-    if progress:
-        print("\r\033[K", end="", file=sys.stderr)
     return output, invalid, failed
 
 

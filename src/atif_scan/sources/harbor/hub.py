@@ -45,8 +45,7 @@ from ...data.jsonval import (
     is_object,
     number,
 )
-from ...data.loader import TraceError, load_trace
-from ..inputs import Source, SourceError, local_fingerprint
+from ..inputs import LocalTrace, Source, SourceError, local_fingerprint
 from ..sync import private_directory, private_tree
 from .files import (
     OVERRIDE,
@@ -74,8 +73,6 @@ from .listing import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
-
-    from ...data.model import Trace
 
 JOB = re.compile(
     r"^(?:harbor://jobs/|https?://hub\.harborframework\.com/jobs/)(" + UUID + r")(?:[/?#].*)?$"
@@ -311,15 +308,6 @@ def save_listing(
         tmp.replace(dest / SAVED_LISTING)
     except (OSError, TypeError, ValueError):
         pass  # a missing sidecar only means a later local rescan lacks Hub facts
-
-
-def _loader(path: Path) -> Callable[[], Trace]:
-    def load() -> Trace:
-        if not path.is_file():
-            raise TraceError("no_trajectory_downloaded")
-        return load_trace(path)
-
-    return load
 
 
 def _fetch_archive(
@@ -645,7 +633,7 @@ def _trial_sources(
     return [
         Source(
             trial_label(row),
-            _loader(paths[str(row["id"])]),
+            LocalTrace(paths[str(row["id"])], harbor_download=True),
             meta=trial_meta(row, chains.get(str(row["id"]))),
             fingerprint=local_fingerprint(paths[str(row["id"])]),
             details=_details(paths[str(row["id"])]),
