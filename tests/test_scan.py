@@ -58,6 +58,23 @@ def test_prompt_and_copied_context_excluded(source, copied):
     assert r["awareness.named_benchmark"].status == Status.UNKNOWN
 
 
+def test_agent_surfaces_reuse_evidence_but_not_iterator_state():
+    raw = trajectory("first", reasoning="thought", tool="bash", args={"command": "sample"})
+    raw["steps"][0]["observation"] = {"results": [{"source_call_id": "c1", "content": "output"}]}
+    raw["steps"].insert(0, {"source": "user", "message": "prompt"})
+    raw["steps"].extend(trajectory("copied", copied=True)["steps"])
+    raw["steps"].extend(trajectory("last")["steps"])
+    trace = parse_trace(raw)
+
+    partial = trace.agent_surfaces()
+    first = next(partial)
+    surfaces = list(trace.agent_surfaces())
+    assert [s.content.text for s in surfaces] == ["first", "thought", "sample", "last", ""]
+    assert first is surfaces[0]
+    assert all(a is b for a, b in zip(partial, surfaces[1:], strict=True))
+    assert next(parse_trace(raw).agent_surfaces()) is not first
+
+
 def test_observation_not_agent_text():
     raw = trajectory("Normal reasoning", tool="bash", args={"command": "true"})
     raw["steps"][0]["observation"] = {
