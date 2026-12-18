@@ -50,7 +50,7 @@ from .web_gaps import web_gaps
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from .model import Trace
+    from .model import Trace, Usage
 
 
 # Agent-authored text vs reported completion tokens: a fact about the trace, used by
@@ -106,7 +106,7 @@ def output_ratio(trace: Trace) -> OutputRatio | None:
     if tokens <= 0:
         return None
     # Compacted final totals include calls the recorded steps don't show.
-    low = answer_only and not (whole and trace.compacted)
+    low = answer_only and not (whole and trace.compacted) and not trace.v2_usage_incomplete
     return OutputRatio(chars, tokens, answer_only, low, separate)
 
 
@@ -209,7 +209,15 @@ def trial_task(
     return as_str(recorded.get("task")) or inferred
 
 
-def _usage(trace: Trace) -> tuple[Doc | None, str | None]:
+def _selected_usage(trace: Trace) -> tuple[Usage | None, str | None]:
+    if (v2 := trace.v2_usage) is not None:
+        if v2.usage is not None and trace.v2_usage_incomplete:
+            return replace(v2.usage, cost_usd=None), "steps_partial"
+        return v2.usage, v2.basis
+    return _legacy_usage(trace)
+
+
+def _legacy_usage(trace: Trace) -> tuple[Usage | None, str | None]:
     """(tokens and cost, where from): final_metrics totals, else the steps' own usage
     (e.g. the harness died before writing totals); `steps_partial` when some LLM calls
     recorded none, or some steps omit a token kind others record (a lower bound)."""
@@ -219,6 +227,11 @@ def _usage(trace: Trace) -> tuple[Doc | None, str | None]:
         usage = replace(trace.step_usage, cost_usd=usage.cost_usd if usage else None)
         partial = trace.calls_without_usage or trace.step_kinds_partial
         basis = "steps_partial" if partial else "steps"
+    return usage, basis
+
+
+def _usage(trace: Trace) -> tuple[Doc | None, str | None]:
+    usage, basis = _selected_usage(trace)
     if usage is None:
         return None, basis
     tokens = {
@@ -233,6 +246,28 @@ def _usage(trace: Trace) -> tuple[Doc | None, str | None]:
 def _has_totals(trace: Trace) -> bool:
     usage = trace.usage
     return usage is not None and (usage.prompt_tokens, usage.completion_tokens) != (None, None)
+
+
+def _trajectory_usage_facts(trace: Trace, basis: str | None) -> Doc:
+    v2 = trace.v2_usage
+    usage = trace.usage if v2 is None else v2.usage
+    missing = trace.calls_without_usage if v2 is None else v2.calls_without_usage
+    result: Doc = {
+        "calls_without_usage": missing if v2 is not None or basis == "steps_partial" else 0,
+        "cache_write_tokens": usage.cache_write_tokens if usage else None,
+        "trajectory_completion_token_basis": (
+            usage.completion_basis if usage and usage.completion_tokens is not None else None
+        ),
+    }
+    if v2 is not None and not trace.v2_usage_incomplete:
+        if usage is not None and usage.cost_usd is not None:
+            # Some calls may report a charge but no token counts. Missing tokens
+            # do not imply extra spend outside a cost already covering those calls.
+            result["trajectory_reported_cost_covers_calls"] = True
+        if v2.estimated_cost_usd is not None:
+            # Not a recorded bill; never enters run cost reconciliation or pricing fits.
+            result["trajectory_estimated_cost_usd"] = v2.estimated_cost_usd
+    return result
 
 
 def trace_facts(trace: Trace | None) -> Doc:
@@ -262,17 +297,11 @@ def trace_facts(trace: Trace | None) -> Doc:
         else "answer_only"
         if ratio.answer_only
         else "visible_only",
-        # Final-metrics semantics only, not a claim about run/step totals or billing.
-        "trajectory_completion_token_basis": (
-            trace.usage.completion_basis
-            if trace.usage and trace.usage.completion_tokens is not None
-            else None
-        ),
+        **_trajectory_usage_facts(trace, basis),
         "usage": usage,
         # A fixed code: where the trajectory's tokens come from (final_metrics totals, or
         # summed step metrics, `steps_partial` when some agent steps recorded none).
         "usage_basis": basis,
-        "calls_without_usage": trace.calls_without_usage if basis == "steps_partial" else 0,
         # Explicit fast-agent provider retries are harness events, not proof of
         # missing usage or agent history, whatever the accounting basis.
         "stream_retry_attempts": trace.stream_retry_attempts,
@@ -286,7 +315,6 @@ def trace_facts(trace: Trace | None) -> Doc:
         "final_stop_reason": trace.final_stop_reason,
         # Token kinds only some metered steps record (their step sums are lower bounds).
         "step_kinds_partial": list(trace.step_kinds_partial) or None,
-        "cache_write_tokens": trace.usage.cache_write_tokens if trace.usage else None,
         **steps_vs_totals(trace),
     }
 

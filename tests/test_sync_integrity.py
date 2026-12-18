@@ -5,10 +5,10 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import override
 
 import pytest
 from test_sync import FS, ROOT, job_files, trajectory
-from typing_extensions import override
 
 from atif_scan.cli import main
 from atif_scan.data.loader import TraceError

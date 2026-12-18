@@ -20,6 +20,7 @@ from ..data.model import Channel, Content, Locator, Step, ToolCall, Trace
 if TYPE_CHECKING:
     from ..checks import Severity
     from ..data.jsonval import Doc
+    from ..data.model import Observation
     from ..engine import Assessment
 
 WINDOW = 160  # characters of context on each side of a matched span
@@ -114,6 +115,8 @@ def trace_secrets(trace: Trace) -> frozenset[str]:
     each occurrence gets masked (an account UUID repeated bare is no longer key-bound)."""
     texts = []
     for step in trace.steps:
+        if step.system_instructions is not None:
+            texts.append(step.system_instructions.text or "")
         texts += [step.message.text or "", step.reasoning.text or ""]
         texts += [c.text or "" for call in step.calls for _, c in call.fields]
         # Native arguments are flattened into scalar fields without their header
@@ -233,7 +236,7 @@ def cite(trace: Trace, at: Locator, known: frozenset[str] | None = None) -> Doc:
         return result
     content, tool = _surface(step, at)
     if tool is not None:
-        result["tool"] = tool
+        result["tool"] = mask(tool, known) if trace.v2 is not None else tool
     before, match, after = _excerpt(content.text if content is not None else "", at, known)
     result.update(before=before, match=match, after=after)
     # Keys already set (pairing_reconstructed) keep their place in the citation.
@@ -269,7 +272,7 @@ def _context(step: Step, at: Locator, known: frozenset[str]) -> Doc:
 
 def _call_context(step: Step, call: ToolCall, known: frozenset[str]) -> Doc:
     intent = step.reasoning.text or step.message.text
-    observation = next((o for o in step.observations if o.source_call_id == call.result_key), None)
+    observation = _call_observation(step, call)
     output = observation.content.text if observation is not None else None
     out: Doc = {}
     if observation is not None and observation.pairing_reconstructed:
@@ -277,6 +280,12 @@ def _call_context(step: Step, call: ToolCall, known: frozenset[str]) -> Doc:
     out["context_before"] = _tail(intent, known=known) if intent else ""
     out["context_after"] = _head(output, known=known) if output else ""
     return out
+
+
+def _call_observation(step: Step, call: ToolCall) -> Observation | None:
+    if step.exact_results:
+        return next((o for _, o in step.results_for(call)), None)
+    return next((o for o in step.observations if o.source_call_id == call.result_key), None)
 
 
 def citations(

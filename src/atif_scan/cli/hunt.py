@@ -144,10 +144,12 @@ def _metadata(path: Path) -> JsonObject:
     return meta
 
 
-def server_command(trace: str, images: ImageChecker | None = None) -> str:
+def server_command(
+    trace: str, images: ImageChecker | None = None, *, expected_digest: str | None = None
+) -> str:
     """The read-only MCP server for one trajectory, as a shell command for `--stdio`;
     with `images`, bound to that image model's stored transcripts."""
-    bound = [trace]
+    bound = ["--expect-digest", expected_digest, trace] if expected_digest else [trace]
     if images is not None:
         bound += ["--image-model", images.model, "--image-store", str(images.store)]
     if importlib.util.find_spec("mcp") is not None:
@@ -169,8 +171,15 @@ def _command(
         trace = as_str(metadata.get("trace_path"))
         if not trace or not Path(trace).is_file():
             return "no local trajectory for --inspect-tool"
+        digest = (
+            as_str(metadata.get("digest")) if metadata.get("trace_format") == "atif_v2" else None
+        )
+        if metadata.get("trace_format") == "atif_v2" and not re.fullmatch(
+            r"[0-9a-f]{16}", digest or ""
+        ):
+            return "no valid trajectory digest for --inspect-tool"
         # Keep the inspection tools available beyond the first tool round.
-        server = server_command(trace, images)
+        server = server_command(trace, images, expected_digest=digest)
         extra = ["--structured-tool-policy", "always", "--stdio", server]
     return [
         *("--model", args.model, "--no-shell", "--no-subagents", "--quiet"),

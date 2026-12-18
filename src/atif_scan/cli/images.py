@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..checks import ImageReading, Status
-from ..data.loader import MAX_BYTES
+from ..data.loader import read_bytes
 from ..data.media import Media, find_media
 from ..data.paths import home
 from ..detectors.recall import walk
@@ -49,6 +49,7 @@ from ..evidence.transcripts import (
     stored_path,
     transcript_from,
 )
+from ..reader import is_v2
 from .fast_agent import run_go
 
 if TYPE_CHECKING:
@@ -121,6 +122,40 @@ def context_images(trace: Trace, before: int | None = None) -> list[str]:
     return ids
 
 
+def _blocking_images(trace: Trace, assessments: Iterable[Assessment]) -> list[str]:
+    if trace.v2 is None:
+        last = last_blocked_step(assessments)
+        return context_images(trace, before=last) if last is not None else []
+    # The flat document can contain unrelated agents' images. Only send context
+    # preceding a blocked candidate in its own trajectory.
+    limits = _image_horizons(trace, assessments)
+    selected: dict[str, None] = {}
+    for authored, surface in walk(trace):
+        index = surface.at.step
+        lane = trace.steps[index].trajectory_id
+        if not authored and lane and index < limits.get(lane, 0):
+            selected.update(dict.fromkeys(surface.content.media_ids))
+    return list(selected)
+
+
+def _image_horizons(trace: Trace, assessments: Iterable[Assessment]) -> dict[str, int]:
+    limits: dict[str, int] = {}
+    for assessment in assessments:
+        result = assessment.result
+        if result.status != Status.UNKNOWN:
+            continue
+        blocked = {
+            trace.steps[u.at.step].trajectory_id
+            for u in result.unread
+            if u.reason == "media" and u.at is not None
+        }
+        for at in result.evidence:
+            tid = trace.steps[at.step].trajectory_id
+            if tid and tid in blocked:
+                limits[tid] = max(limits.get(tid, 0), at.step)
+    return limits
+
+
 def parse_answer(text: str) -> Transcript | None:
     """fast-agent's reply, or None. It may print a status line before the JSON."""
     lines = [line for line in text.splitlines() if line.startswith("{")]
@@ -147,8 +182,7 @@ class ImageChecker:
     ) -> tuple[dict[str, ImageReading], Doc]:
         """(readings by image sha256, counts for the report). Empty when no check is
         blocked by an image; unanswered images are simply absent (still unread)."""
-        last = last_blocked_step(assessments)
-        needed = context_images(trace, before=last) if last is not None else []
+        needed = _blocking_images(trace, assessments)
         if not needed:
             return {}, {}
         ids = needed[:MAX_IMAGES]
@@ -241,12 +275,16 @@ def _payloads(trajectory: Path | None, wanted: set[str] | None) -> dict[str, Med
     if trajectory is None:
         return found
     try:
-        if trajectory.stat().st_size > MAX_BYTES:
-            return found
-        raw: object = json.loads(trajectory.read_bytes())
+        data = read_bytes(trajectory)
+        if is_v2(data):
+            from ..reader.images import visible_media  # noqa: PLC0415 - lazy v2 SDK
+
+            media = visible_media(data)
+        else:
+            media = find_media(json.loads(data))
     except (OSError, ValueError, RecursionError):
         return found
-    for m in find_media(raw):
+    for m in media:
         if (wanted is None or m.digest in wanted) and m.digest not in found:
             found[m.digest] = m
     return found

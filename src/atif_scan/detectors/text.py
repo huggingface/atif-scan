@@ -91,6 +91,8 @@ def unrecorded_results(trace: Trace) -> list[Unread]:
     unread: list[Unread] = []
     last = len(trace.steps) - 1
     for step, call in trace.agent_calls():
+        if not call.counts_as_call:
+            continue
         if results := _recorded(step, call):
             unread += _terminal_gaps(step, call, results)
             continue

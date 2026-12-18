@@ -12,7 +12,7 @@ from ..data.jsonval import identifier
 from ..sources.harbor.files import SUBMISSION_BYTES, submission, text_label
 from ..sources.harbor.hub import is_harbor
 from ..sources.sync import default_sync_root
-from . import bench, hunt, labels
+from . import bench, hunt, labels, parity
 from .args import _check_combinations, _check_input_source, build_parser, price
 from .inspect import inspect
 from .scan import scan
@@ -70,8 +70,8 @@ def _task_subset(
     return tasks
 
 
-# Subcommands come first; scan an input with one of these names as ./labels or ./hunt.
-COMMANDS = {"labels": labels.main, "hunt": hunt.main, "runs": bench.main}
+# Subcommands come first; scan an input with one of these names as e.g. ./parity.
+COMMANDS = {"labels": labels.main, "hunt": hunt.main, "runs": bench.main, "parity": parity.main}
 
 
 def _scan_mode(args: argparse.Namespace) -> int:

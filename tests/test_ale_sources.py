@@ -1,10 +1,10 @@
 """ALE recognition uses synthetic receipts, never benchmark traces or credentials."""
 
 import json
+from typing import override
 
 import pytest
 from test_sync import FS, ROOT, trajectory
-from typing_extensions import override
 
 from atif_scan.cli import main
 from atif_scan.data.ale import LIMIT, facts, recognized

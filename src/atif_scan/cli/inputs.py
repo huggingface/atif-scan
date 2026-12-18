@@ -17,6 +17,7 @@ from ..checks import Context, identifier
 from ..data.ale import BENCHMARK
 from ..data.facts import trial_task
 from ..data.loader import TraceError
+from ..data.trace_paths import trace_variant
 from ..detectors import builtin_detectors
 from ..detectors.priming import builtin_allowances
 from ..packs import BUNDLED, recognise, tasks_needed, untruncated_task
@@ -269,7 +270,10 @@ def folder_task(source: Source) -> str | None:
     contain `__` too (`2026-08-19__20-38-18`), so the part closest to the file wins.
     Harbor cuts a task name to 32 characters in the folder name; a bundled pack's task
     is restored from its cut name (None when two tasks share it)."""
-    for part in reversed(re.split(r"[\\/]", source.hint or source.label)):
+    parts = re.split(r"[\\/]", source.hint or source.label)
+    if source.hint and trace_variant(parts[-1]) is not None:
+        parts.pop()
+    for part in reversed(parts):
         task, separator, _ = part.partition("__")
         if separator and task:
             try:

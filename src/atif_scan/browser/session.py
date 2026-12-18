@@ -16,9 +16,10 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ..data.jsonval import count
-from ..data.loader import MAX_BYTES, load_bytes
+from ..data.loader import MAX_BYTES
 from ..evidence.cite import mask, trace_secrets
 from ..evidence.extract import _segment_content, read_segment
+from ..reader import load_bytes
 from .answers import answer_rows, question_labels
 from .feedback import FeedbackStore, digest
 from .findings import apply_titles, fields, findings, first_span

@@ -3,8 +3,9 @@
 Accepted inputs, per positional argument:
 
 - a local file: scanned as-is, whatever its name;
-- a local directory: every file below it whose *name* matches `pattern` (default
-  `trajectory.json`), recursively, in sorted order;
+- a local directory: files below it matching the filename glob, or by default
+  `trajectory.json` and v2 `*.atif.jsonl` / `*.atif-e.jsonl`. Same-stem copies
+  are selected once, preferring consolidated v2, then the journal, then v1;
 - `hf://buckets/<ns>/<bucket>/<path>`, `hf://datasets/<ns>/<repo>[@rev]/<path>`, ...:
   the same file/directory rules on the Hugging Face Hub;
 - a Hub web URL (`https://huggingface.co/buckets/.../tree/...`, `.../blob/...`,
@@ -33,7 +34,9 @@ from urllib.parse import unquote, urlsplit
 
 from ..data.facts import listed_facts
 from ..data.jsonval import Doc, count, identifier
-from ..data.loader import MAX_BYTES, TraceError, load_bytes, load_trace
+from ..data.loader import MAX_BYTES, TraceError
+from ..data.trace_paths import LEGACY_TRACE, preferred_paths, trace_names, trace_variant
+from ..reader import load_bytes, load_trace
 from .ale import Attempt, attempts
 from .harbor.runs import (
     EXCEPTION_MARKER,
@@ -59,7 +62,7 @@ if TYPE_CHECKING:
 
 HF_PREFIX = "hf://"
 HF_HOSTS = {"huggingface.co", "www.huggingface.co", "hf.co"}
-DEFAULT_PATTERN = "trajectory.json"
+DEFAULT_PATTERN = None
 WEB_VIEWS = {"tree", "blob", "resolve"}
 URL_SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
 # Hub URL kinds whose repo is <kind>/<ns>/<name>; models are just <ns>/<name>.
@@ -282,12 +285,27 @@ def _has_state(folder: Path) -> bool:
     return state.exists() or state.is_symlink()
 
 
+def _mirror_member(path: Path) -> Listing | None:
+    """Keep a mirror's inventory authoritative when scanning a file or subtree."""
+    for root in path.parents:
+        if not _has_state(root):
+            continue
+        state = _sync_state(root)
+        relative = path.relative_to(root).as_posix()
+        if relative in state["files"]:
+            return _synced(root, relative, state=state)[0]
+        if path.is_dir():
+            return _synced(root, state=state, prefix=relative + "/")[0]
+        break  # An unlisted, explicitly named file is still selectable as-is.
+    return None
+
+
 def _list_local(value: str) -> Listing:
     root = Path(value)
     if root.is_dir() and _has_state(root):
         return synced_listing(root)
-    if _has_state(root.parent) and root.name in _sync_state(root.parent)["files"]:
-        return synced_listing(root.parent, root.name)
+    if (mirror := _mirror_member(root)) is not None:
+        return mirror
     if root.is_file():
         entry = Entry("", root.stat().st_size)
         return Listing(
@@ -446,19 +464,27 @@ def list_input(value: str, fs: RemoteFS | None = None) -> Listing:
     return _list_local(value)
 
 
-def selected(listing: Listing, pattern: str) -> list[Entry]:
-    """What a scan reads: the file itself, or directory entries whose *name* matches."""
+def matches_trace(name: str, pattern: str | None) -> bool:
+    """Whether a filename is a candidate for the default selection or explicit glob."""
+    return trace_variant(name) is not None if pattern is None else fnmatchcase(name, pattern)
+
+
+def selected(listing: Listing, pattern: str | None) -> list[Entry]:
+    """What a scan reads: an explicit file, or preferred copies of matched filenames."""
     if not listing.directory:
         return list(listing.entries)
-    return [e for e in listing.entries if fnmatchcase(PurePosixPath(e.path).name, pattern)]
+    candidates = [e for e in listing.entries if matches_trace(e.path.rpartition("/")[2], pattern)]
+    preferred = preferred_paths(e.path for e in candidates)
+    return [e for e in candidates if e.path in preferred]
 
 
-def label_for(entry: Entry, pattern: str) -> str | None:
+def label_for(entry: Entry, pattern: str | None) -> str | None:
     """Relative path minus an implied file name; None means "use a positional label"."""
     if not entry.path:
         return None
     folder, _, name = entry.path.rpartition("/")
-    relative = folder if folder and name == pattern else entry.path
+    implied = name == pattern or (pattern is None and name in trace_names())
+    relative = folder if folder and implied else entry.path
     try:
         return identifier(relative)
     except ValueError:
@@ -532,28 +558,45 @@ def _refuse_links(root: Path, names: list[str]) -> None:
             path = path.parent
 
 
-def _synced(root: Path, single: str | None = None) -> tuple[Listing, Callable[[Entry], Path]]:
-    """A mirror's listing, from its inventory, and each entry's local file."""
-    state = _sync_state(root)
-    single = single or state["single"]
-    files = state["files"]
-    names = [single] if single is not None else sorted(files)
+def _mirror_entries(
+    root: Path, files: dict[str, SyncRow], single: str | None, prefix: str
+) -> tuple[Entry, ...]:
+    names = [single] if single is not None else sorted(n for n in files if n.startswith(prefix))
     _refuse_links(root, names)
-    entries = tuple(
-        Entry("" if single is not None else name, files[name]["size"], failed=files[name]["failed"])
+    return tuple(
+        Entry(
+            "" if single is not None else name[len(prefix) :],
+            files[name]["size"],
+            failed=files[name]["failed"],
+        )
         for name in names
     )
 
+
+def _synced(
+    root: Path,
+    single: str | None = None,
+    *,
+    state: SyncState | None = None,
+    prefix: str = "",
+) -> tuple[Listing, Callable[[Entry], Path]]:
+    """A mirror's listing, from its inventory, and each entry's local file."""
+    state = state or _sync_state(root)
+    single = single or (None if prefix else state["single"])
+    files = state["files"]
+    entries = _mirror_entries(root, files, single, prefix)
+
     def local(entry: Entry) -> Path:
-        return root / (single or entry.path)
+        return root / (single or prefix + entry.path)
 
     def opener(entry: Entry) -> Callable[[], Trace]:
         return LocalTrace(local(entry), sync_failed=entry.failed)
 
     def read(relative: str, limit: int = REWARD_BYTES) -> bytes:
-        if files[relative]["failed"]:
+        name = prefix + relative
+        if files[name]["failed"]:
             raise OSError("sync_failed")
-        with (root / relative).open("rb") as handle:
+        with (root / name).open("rb") as handle:
             return handle.read(limit)
 
     listing = Listing(
@@ -563,7 +606,7 @@ def _synced(root: Path, single: str | None = None) -> tuple[Listing, Callable[[E
         opener,
         read,
         local,
-        sync_failed=sum(row["failed"] for row in files.values()),
+        sync_failed=sum(e.failed for e in entries),
     )
     return listing, local
 
@@ -579,7 +622,7 @@ def file_source(label: str, location: str, fs: RemoteFS | None = None) -> Source
 
 def _local_file_source(label: str, path: Path) -> Source:
     source = Source(label, LocalTrace(path), local=path)
-    if path.name not in {"atif.json", "trajectory.json"} or not path.parent.is_dir():
+    if path.name not in (*trace_names("atif"), *trace_names()) or not path.parent.is_dir():
         return source
     root = path.parent
     if root.name == "fast_agent" and root.parent.name == "origin_log":
@@ -611,7 +654,9 @@ def _trial_source(
     if local is not None and not listing.directory:
         explicit = _local_file_source(label, local)
         if explicit.meta:
-            return replace(explicit, fingerprint=fingerprint)
+            return replace(
+                explicit, load=listing.opener(entry), hint=value, fingerprint=fingerprint
+            )
     return Source(
         label,
         listing.opener(entry),
@@ -646,7 +691,7 @@ def _job_trial_source(
     read afresh each scan (never cached). Known from a trial result or a validated
     selection, never from an inferred outcome. Labelled like traced trials: `<trial>/agent`.
     """
-    entry = Entry(f"{folder}/agent/{DEFAULT_PATTERN}", None)
+    entry = Entry(f"{folder}/agent/{LEGACY_TRACE}", None)
     meta = listed_facts(
         hub_trial(saved, entry),
         f"{folder}/{EXCEPTION_MARKER}" in listing.paths,
@@ -697,7 +742,7 @@ def _ale_sources(listing: Listing, found: list[Attempt], before: int) -> list[So
 
 def _explicit_ale_meta(entry: Entry, known: list[Attempt]) -> Doc | None:
     for attempt in known:
-        if entry.path == attempt.trajectory:
+        if attempt.is_trajectory(entry.path):
             return {**attempt.metadata, "trajectory_source": "explicit_pattern"}
     return None
 
@@ -705,7 +750,7 @@ def _explicit_ale_meta(entry: Entry, known: list[Attempt]) -> Doc | None:
 def _listing_sources(
     listing: Listing,
     value: str,
-    pattern: str,
+    pattern: str | None,
     saved: dict[str, SavedRun],
     membership: Mapping[str, bool],
     before: int,
@@ -718,8 +763,8 @@ def _listing_sources(
     counts the sources already resolved, for positional labels."""
     entries = selected(listing, pattern)
     known = attempts(listing)
-    ale = known if pattern == DEFAULT_PATTERN else []
-    entries = [e for e in entries if not any(a.contains(e.path) for a in ale)]
+    ale = known if pattern is None else []
+    entries = [e for e in entries if not any(a.replaces(e.path) for a in ale)]
     sources = [
         _trial_source(
             listing,
@@ -733,7 +778,7 @@ def _listing_sources(
         for n, entry in enumerate(entries)
     ]
     sources += _ale_sources(listing, ale, before + len(sources))
-    if pattern == DEFAULT_PATTERN:
+    if pattern is None:
         sources += [
             _untraced(label, facts) for label, facts in listed_without_trajectory(saved, entries)
         ]
@@ -751,7 +796,7 @@ def _listing_sources(
 
 def resolve(
     values: Sequence[str],
-    pattern: str = DEFAULT_PATTERN,
+    pattern: str | None = DEFAULT_PATTERN,
     fs: RemoteFS | None = None,
     runs: list[Doc] | None = None,
     sync_failures: list[int] | None = None,

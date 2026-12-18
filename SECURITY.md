@@ -132,6 +132,12 @@
   never discovered automatically. The only code loaded without `--plugin` is this
   package's own bundled packs (`atif_scan.packs`), for runs they recognise; `--packs none`
   disables that.
+- [ATIF v2](docs/atif-v2.md) is validated from capped bytes and journals are
+  consolidated in memory. External blobs, file references and URLs are never
+  resolved. Reports include SDK rule codes, not messages, field paths or record
+  identifiers. As with v1, scanning a recording is not proof of its authenticity.
+  V2 review answers are bound to the selected bytes; editing or replacing the
+  file requires regenerating the bundle.
 - The loader has a size cap, but there is no isolation for JSON depth, regex runtime or
   plugin CPU/filesystem use. Use a restricted worker for hostile inputs.
 - `--browse` is private inspection, not report export: a token-authenticated IPv4

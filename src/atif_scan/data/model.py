@@ -129,10 +129,17 @@ class ToolCall:
     provenance: Literal["model_authored", "static_inferred", "runtime_recorded"] = "model_authored"
     ptc_status: Literal["completed", "raised", "in_flight", "cancelled"] | None = None
     ptc_is_error: bool | None = None
+    # A nested v2 dispatch can have its own receipt, independent of the program.
+    exact_result: bool = False
+    # Static candidates may supply loci to scan without being extra dispatches.
+    counts_as_call: bool = True
+    # Legacy dispatches retain only classified fields. Compare their complete JSON
+    # privately without duplicating the payload or treating it as authored input.
+    dispatch_digest: bytes | None = field(default=None, repr=False, compare=False)
 
     @property
     def result_key(self) -> str:
-        return self.result_id if self.result_id is not None else self.id
+        return self.id if self.exact_result or self.result_id is None else self.result_id
 
 
 @dataclass(frozen=True)
@@ -150,6 +157,8 @@ class Observation:
     # One terminal capture for all of the step's typed input (a Terminus 2 batch): it
     # records the batch's output, not which call printed what, so it stays unresolved.
     shared_terminal: bool = False
+    # V1 receipt metadata for parity only. It is not a provider call status.
+    is_error: bool | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -176,6 +185,14 @@ class Step:
     model_name: str | None = None
     # Validated metrics.extra.reasoning_tokens for this step, including zero.
     reasoning_tokens: int | None = None
+
+    # V2 local provenance. IDs are untrusted, private; only step numbers go in reports.
+    trajectory_id: str | None = field(default=None, repr=False)
+    original_trajectory_id: str | None = field(default=None, repr=False)
+    native_step_id: int | None = None
+    exact_results: bool = False
+    # Header context belongs to this trajectory, not to the agent's authored message.
+    system_instructions: Content | None = field(default=None, repr=False)
 
     @property
     def authored(self) -> bool:
@@ -206,6 +223,13 @@ class Step:
         Empty IDs never link calls to each other. The legacy lone-call fallback only
         includes observations with neither an ID nor an indexed association.
         """
+        if self.exact_results:
+            return [
+                (j, obs)
+                for j, obs in enumerate(self.observations)
+                if obs.source_call_index == call.index
+                or (obs.source_call_index is None and call.id and obs.source_call_id == call.id)
+            ]
         # A dispatch ledger has no child output. The program may print a summary,
         # transform or hide results; its aggregate is not the child's full result.
         if call.result_id is not None and any(
@@ -283,6 +307,29 @@ ACTION_CLAIM = re.compile(
 
 
 @dataclass(frozen=True)
+class V2Info:
+    """Wire format and distinct SDK rule codes, never raw findings or identifiers."""
+
+    kind: Literal["events", "trajectories"]
+    sessions: int
+    trajectories: int
+    errors: tuple[str, ...]
+    warnings: tuple[str, ...]
+    source_digest: str = field(repr=False)
+
+
+@dataclass(frozen=True)
+class V2Usage:
+    """Document accounting over native steps and internal calls, not authored text."""
+
+    usage: Usage | None
+    basis: Literal["final_metrics", "steps", "steps_partial"] | None
+    calls_without_usage: int
+    estimated_cost_usd: float | None = None
+    authored_totals: bool = False
+
+
+@dataclass(frozen=True)
 class Trace:
     schema_version: str | None
     steps: tuple[Step, ...]
@@ -350,13 +397,18 @@ class Trace:
     # Nonempty root notes only: presence is not validation of a scope explanation.
     # Never retain the free prose.
     has_notes: bool = False
+    v2: V2Info | None = None
+    v2_usage: V2Usage | None = None
+    # Fixed reason codes for missing/unreliable evidence at the format boundary.
+    projection_gaps: tuple[str, ...] = ()
 
     @cached_property
     def totals_match_last_call(self) -> bool:
         """final_metrics prompt and completion totals equal the last metered step's own,
         while two or more metered steps sum to more. With rising step metrics they may
         be running totals instead (`step_usage_rising`), where that is correct."""
-        usage, last, steps = self.usage, self.last_step_usage, self.step_usage
+        usage = self.usage if self.v2_usage is None else self.authored_usage
+        last, steps = self.last_step_usage, self.step_usage
         if usage is None or last is None or steps is None or self.metered_steps < MIN_METERED_CALLS:
             return False
         if usage.prompt_tokens is None or usage.completion_tokens is None:
@@ -373,7 +425,26 @@ class Trace:
     @property
     def authored_usage(self) -> Usage | None:
         """Prefer reconciled root totals; canonical metrics remain unchanged."""
+        if self.v2_usage is not None and (
+            not self.v2_usage.authored_totals or self.v2_usage_incomplete
+        ):
+            return None
         return self.root_usage or self.usage
+
+    @property
+    def v2_usage_incomplete(self) -> bool:
+        """Known file/lineage gaps, including diagnostics attached after projection."""
+        return self.v2_usage is not None and any(
+            gap
+            in {
+                "running",
+                "invalid_document",
+                "unconfirmed_end",
+                "truncated_tail",
+                "replay_uncertain",
+            }
+            for gap in self.projection_gaps
+        )
 
     @cached_property
     def step_models(self) -> dict[str, int]:
@@ -420,7 +491,14 @@ class Trace:
     def recording_gaps(self) -> bool:
         """Parts of the session aren't in the trace: negatives must not read as clean.
         (`head_missing` isn't one: many exporters simply don't record the prompt.)"""
-        return bool(self.compacted) or self.results_unrecorded or self.actions_unrecorded
+        # A missing field on an otherwise intact action is represented by an
+        # unreadable surface. Only checks needing that surface lose coverage.
+        local = {"v2_action_arguments_incomplete", "v2_action_output_incomplete"}
+        return (
+            bool(set(self.projection_gaps) - local or self.compacted)
+            or self.results_unrecorded
+            or self.actions_unrecorded
+        )
 
     @cached_property
     def reasoning_exposure(self) -> str:
@@ -435,6 +513,8 @@ class Trace:
             return "recorded"
         usage = self.authored_usage
         tokens = usage.reasoning_tokens if usage else None
+        if self.v2_usage is not None:
+            return "withheld" if tokens or any(s.reasoning_tokens for s in steps) else "none"
         if tokens is None and (usage is None or usage.completion_tokens is None):
             metered = [s for s in steps if s.completion_tokens is not None]
             tokens = step_reasoning_tokens(metered)
@@ -483,11 +563,11 @@ class Trace:
 
     @cached_property
     def tool_calls(self) -> int:
-        return sum(1 for _ in self.agent_calls())
+        return sum(call.counts_as_call for _, call in self.agent_calls())
 
     @property
     def unrecognized_tool_calls(self) -> int:
-        return sum(call.tool == "other" for _, call in self.agent_calls())
+        return sum(call.counts_as_call and call.tool == "other" for _, call in self.agent_calls())
 
 
 def step_reasoning_tokens(steps: list[Step]) -> int | None:

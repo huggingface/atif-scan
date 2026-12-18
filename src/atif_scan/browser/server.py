@@ -8,7 +8,7 @@ import socket
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from importlib.resources import files
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 from ..data.jsonval import as_str, count, is_object
 from .feedback import MAX_NOTE, VERDICTS
@@ -129,14 +129,14 @@ class DeskServer(HTTPServer):
         self.url = f"{self.origin}/#token={self.token}"
         self.socket.settimeout(SOCKET_TIMEOUT)
 
-    # Python 3.11 stdlib has no override decorator; keep this transport dependency-free.
-    def get_request(self) -> tuple[socket.socket, object]:  # ty: ignore[missing-override-decorator]
+    @override
+    def get_request(self) -> tuple[socket.socket, object]:
         connection, address = super().get_request()
         connection.settimeout(SOCKET_TIMEOUT)
         return connection, address
 
-    # Python 3.11 stdlib has no override decorator; keep this transport dependency-free.
-    def handle_error(self, request: object, client_address: object) -> None:  # ty: ignore[missing-override-decorator]
+    @override
+    def handle_error(self, request: object, client_address: object) -> None:
         # Last-resort stdlib boundary: never print tracebacks containing private data.
         # Expected input/storage errors are translated in the handler, not here.
         pass
@@ -147,12 +147,12 @@ class Handler(BaseHTTPRequestHandler):
 
     server: DeskServer
 
-    # Python 3.11 stdlib has no override decorator; keep this transport dependency-free.
-    def log_message(self, format: str, *args: object) -> None:  # ty: ignore[missing-override-decorator]
+    @override
+    def log_message(self, format: str, *args: object) -> None:
         """No request, token, path or exception logging."""
 
-    # Python 3.11 stdlib has no override decorator; keep this transport dependency-free.
-    def finish(self) -> None:  # ty: ignore[missing-override-decorator]
+    @override
+    def finish(self) -> None:
         try:
             super().finish()
         finally:
@@ -199,15 +199,13 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, status: int, document: Doc) -> None:
         self._reply(status, json.dumps(document).encode("utf-8"), "application/json")
 
-    # Python 3.11 stdlib has no override decorator; keep this transport dependency-free.
-    def send_error(  # ty: ignore[missing-override-decorator]
-        self, code: int, message: str | None = None, explain: str | None = None
-    ) -> None:
+    @override
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
         # BaseHTTPRequestHandler's default errors echo the untrusted request.
         self._json(code, {"error": "request_rejected"})
 
-    # Python 3.11 stdlib has no override decorator; keep this transport dependency-free.
-    def parse_request(self) -> bool:  # ty: ignore[missing-override-decorator]
+    @override
+    def parse_request(self) -> bool:
         if not super().parse_request():
             return False
         if len(self.path.encode("utf-8")) > MAX_URL:

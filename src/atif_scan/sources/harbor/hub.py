@@ -33,6 +33,8 @@ from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Protocol
 
 from ...data.jsonval import (
@@ -45,6 +47,7 @@ from ...data.jsonval import (
     is_object,
     number,
 )
+from ...data.trace_paths import LEGACY_TRACE, choose_trace, trace_files, trace_variant
 from ..inputs import LocalTrace, Source, SourceError, local_fingerprint
 from ..sync import private_directory, private_tree
 from .files import (
@@ -58,7 +61,6 @@ from .files import (
 from .listing import (
     SAVED_LISTING,
     TRIAL_ID,
-    TRIAL_NAME,
     UUID,
     job_datasets,
     retry_base,
@@ -72,7 +74,6 @@ from .listing import (
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from pathlib import Path
 
 JOB = re.compile(
     r"^(?:harbor://jobs/|https?://hub\.harborframework\.com/jobs/)(" + UUID + r")(?:[/?#].*)?$"
@@ -327,26 +328,68 @@ def _fetch_archive(
         with contextlib.suppress(SourceError):  # every trial then reports as unavailable
             cli.run("hub", "job", "download", job, "-o", str(target))
     private_tree(dest)
-    found = {p.parent.parent.name: p for p in target.rglob("agent/trajectory.json")}
-    return {str(r["id"]): found.get(trial_label(r), target / "missing") for r in rows}
+    wanted = {trial_label(r) for r in rows}
+    found: dict[str, list[list[Path]]] = {}
+    for agent in target.rglob("agent"):
+        if agent.parent.name in wanted and (candidates := trace_files(agent)):
+            found.setdefault(agent.parent.name, []).append(candidates)
+    paths = {
+        name: _chosen_path(groups[0], target / "missing")
+        for name, groups in found.items()
+        if len(groups) == 1
+    }
+    return {str(r["id"]): paths.get(trial_label(r), target / "missing") for r in rows}
 
 
-def _fetch_trajectory(cli: Harbor, row: Mapping[str, object], path: Path, dest: Path) -> bool:
-    """Download one trial's trajectory to `path`; False when it isn't there after."""
-    path.unlink(missing_ok=True)
+def _chosen_path(candidates: list[Path], missing: Path) -> Path:
     try:
-        cli.run("hub", "trial", "download", str(row["id"]), "--trajectory", "-o", str(dest))
+        return choose_trace(candidates)
+    except (FileNotFoundError, ValueError):
+        return missing
+
+
+def _trial_paths(folder: Path) -> list[Path]:
+    return trace_files(folder) + trace_files(folder / "agent")
+
+
+def _clear_trace(folder: Path) -> None:
+    """Discard all spellings of the previous download, not other trace stems."""
+    paths = _trial_paths(folder)
+    chosen = _chosen_path(paths, folder / LEGACY_TRACE)
+    variant = trace_variant(chosen.name)
+    if variant is None:
+        return
+    for path in paths:
+        if (candidate := trace_variant(path.name)) is not None and candidate[0] == variant[0]:
+            path.unlink(missing_ok=True)
+
+
+def _fetch_trajectory(cli: Harbor, row: Mapping[str, object], folder: Path, dest: Path) -> Path:
+    """Install a fresh download, never selecting a stale alternate from the mirror."""
+    missing = folder / LEGACY_TRACE
+    _clear_trace(folder)
+    with TemporaryDirectory(prefix=".atif-harbor-", dir=dest) as staging:
+        return _download_trial(cli, row, Path(staging), folder, missing)
+
+
+def _download_trial(
+    cli: Harbor, row: Mapping[str, object], staging: Path, folder: Path, missing: Path
+) -> Path:
+    output = staging / "download"
+    private_directory(output)
+    try:
+        cli.run("hub", "trial", "download", str(row["id"]), "--trajectory", "-o", str(output))
     except SourceError:
-        path.unlink(missing_ok=True)
-        return False
-    # Harbor names the folder after the trial; move it if it differs from our label.
-    if not path.is_file():
-        name = str(row.get("name") or "")
-        candidate = dest / name / "trajectory.json" if TRIAL_NAME.fullmatch(name) else None
-        if candidate is not None and candidate.is_file() and candidate != path:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            candidate.replace(path)
-    return path.is_file()
+        return missing
+    private_tree(staging)
+    trial = output / folder.name
+    paths = _trial_paths(trial)
+    chosen = _chosen_path(paths, trial / LEGACY_TRACE)
+    for path in paths:
+        target = folder / path.relative_to(trial)
+        private_directory(target.parent)
+        path.replace(target)
+    return folder / chosen.relative_to(trial)
 
 
 RESULT = "result.json"
@@ -479,26 +522,34 @@ def fetch(
     private_tree(dest)
     if full:
         return _fetch_archive(cli, job, rows, dest, refresh, progress)
-    paths = {str(r["id"]): dest / trial_label(r) / "trajectory.json" for r in rows}
+
+    def cached(row: Mapping[str, object]) -> Path:
+        folder = dest / trial_label(row)
+        return _chosen_path(_trial_paths(folder), folder / LEGACY_TRACE)
+
+    paths = {str(r["id"]): cached(r) for r in rows}
 
     def missing(row: Mapping[str, object]) -> tuple[bool, bool]:
+        folder = dest / trial_label(row)
         path = paths[str(row["id"])]
-        return refresh or not path.is_file(), refresh or not (path.parent / RESULT).is_file()
+        return refresh or not path.is_file(), refresh or not (folder / RESULT).is_file()
 
     todo = [r for r in rows if any(missing(r))]
     downloads = _Downloads(len(todo), len(rows) - len(todo), progress)
 
-    def one(row: Mapping[str, object]) -> None:
-        path = paths[str(row["id"])]
+    def one(row: Mapping[str, object]) -> tuple[str, Path]:
+        key = str(row["id"])
+        folder = dest / trial_label(row)
         trajectory, result = missing(row)
-        ok = _fetch_trajectory(cli, row, path, dest) if trajectory else True
-        saved = _fetch_result(cli, row, path.parent / RESULT) if result else True
-        downloads.finished(ok, saved)
+        path = _fetch_trajectory(cli, row, folder, dest) if trajectory else paths[key]
+        saved = _fetch_result(cli, row, folder / RESULT) if result else True
+        downloads.finished(path.is_file(), saved)
+        return key, path
 
     if todo:
         downloads.report()
         with ThreadPoolExecutor(max(1, workers)) as pool:
-            list(pool.map(one, todo))
+            paths = {**paths, **dict(pool.map(one, todo))}
     private_tree(dest)
     return paths
 

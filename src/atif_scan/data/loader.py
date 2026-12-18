@@ -406,7 +406,12 @@ def _observation(value: object) -> Observation:
         source_call_id = None
     if source_call_id is not None and not isinstance(source_call_id, str):
         raise TraceError("invalid_observation_call_id")
-    return Observation(source_call_id, content(value.get("content")))
+    error = as_object(value.get("extra")).get("is_error")
+    return Observation(
+        source_call_id,
+        content(value.get("content")),
+        is_error=error if isinstance(error, bool) else None,
+    )
 
 
 _STRING_OR_REDACTED = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|\[REDACTED\]')
@@ -450,11 +455,18 @@ def load_bytes(data: bytes) -> Trace:
         raise TraceError("unreadable_trace") from None
 
 
-def load_trace(path: Path) -> Trace:
+def read_bytes(path: Path) -> bytes:
     try:
         if path.stat().st_size > MAX_BYTES:
             raise TraceError("trace_too_large")
-        data = path.read_bytes()
+        with path.open("rb") as f:
+            data = f.read(MAX_BYTES + 1)
     except OSError:
         raise TraceError("unreadable_trace") from None
-    return load_bytes(data)
+    if len(data) > MAX_BYTES:
+        raise TraceError("trace_too_large")
+    return data
+
+
+def load_trace(path: Path) -> Trace:
+    return load_bytes(read_bytes(path))

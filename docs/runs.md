@@ -11,10 +11,15 @@ Each positional argument is one of:
 | Input | What gets scanned | Report label |
 |---|---|---|
 | a file | that file, whatever its name | `input-0001`, `input-0002`, … |
-| a directory | every file named `--pattern` (default `trajectory.json`) below it, recursively, sorted | path relative to the directory, e.g. `build-pov-ray__GFbsUXj` |
+| a directory | [v1 and v2 traces](atif-v2.md) or a `--pattern` override, recursively, sorted | path relative to the directory, e.g. `build-pov-ray__GFbsUXj` |
 | `hf://buckets/<ns>/<bucket>/<path>` | same file/directory rules, on the Hub | same |
 | `hf://datasets/<ns>/<repo>[@rev]/<path>` | same | same |
 | `https://huggingface.co/...` (`/tree/`, `/blob/`, `/resolve/`) | translated to the `hf://` form | same |
+
+Default discovery groups variants by folder and stem. It prefers `*.atif.jsonl`,
+then `*.atif-e.jsonl` (plain before gzip for each), then `trajectory.json`. This
+is a filename choice, not a comparison of the files. A corrupt selected input
+does not silently fall back to another variant.
 
 `--pattern` matches file *names* (`'*.json'`, `'trajectory*.json'`). When the name is the
 literal pattern it's dropped from the label. Pass several arguments to mix sources. A

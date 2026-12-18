@@ -17,7 +17,8 @@ detector or changing the engine.
 | `sources.harbor.hub` | `harbor://jobs/<id>`: Hub listing (task/reward/cost) and trajectory downloads via the `harbor` CLI |
 | `sources.harbor.listing` | Hub listing rows: validation and allowlisted run/trial facts, shared by live and saved listings (no I/O) |
 | `sources.layout` | `--inspect`: classifies a listing (Harbor markers, roles, anomalies) without reading traces |
-| `data.model`, `data.loader` | Immutable `Trace → Step → ToolCall / Observation` view of ATIF v1, and the parser that builds it |
+| `data.model`, `data.loader` | Shared immutable `Trace → Step → ToolCall / Observation` and the stdlib v1 parser |
+| `reader` | Public byte/file entry points; lazy ATIF SDK validation, consolidation and v2 evidence projection |
 | `data.content`, `data.tools`, `data.pairing`, `data.usage` | What the loader reads: a value's text and media; tool categories and argument channels; call/result pairing; recorded usage and retries |
 | `data.submission` | A trial's submitted git patch (DeepSWE `artifacts/model.patch`): file paths, change kinds and added lines, memory only; read beside the trajectory by `sources.harbor.runs.submission_near` into `Context.submission` |
 | `data.jslit`, `data.shell` | Static readers for Codex code-mode programs and shell commands (never executed); unreadable input is unknown or falls back to text patterns |
@@ -48,11 +49,12 @@ itself.
 
 ## Input scope
 
-- Accepts `ATIF-v1.x` (or no version). Other major versions are rejected. The loader
-  checks the structures it uses, ignores unrelated extensions, and doesn't claim full
-  schema validation. Files over 256 MiB are rejected.
-- The `Trace` is an analysis view, not a lossless copy. Top-level metadata and usage
-  stats are dropped.
+- `atif_scan.load_trace(path)` and `load_bytes(data)` accept v1 JSON, consolidated v2
+  JSONL and v2 event streams. `parse_trace(value)` remains the v1 object adapter.
+  V1 accepts `ATIF-v1.x` (or no version), checking structures used rather than the
+  full schema. See [ATIF v2](atif-v2.md) for SDK validation and replay limits.
+- `Trace` is an analysis view, not a lossless copy. It retains selected usage facts
+  and private provenance for evidence links, not arbitrary top-level metadata.
 - Text fields become `Content`. Formats it can't read get `understood=False`, and
   detectors report `unknown` for them instead of `no_match`. Images and other binary
   blocks are excluded from text checks. That doesn't mean they contain nothing relevant.

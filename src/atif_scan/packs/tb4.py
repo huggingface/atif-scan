@@ -21,7 +21,7 @@ from ..data import shell
 from ..data.model import Channel, Locator, Surface, Trace
 from ..detectors import SurfaceDetector
 from ..detectors.catalog import TaskCatalogRecall, catalog_version, task_name_pattern
-from ..detectors.recall import walk
+from ..detectors.recall import has_single_timeline, walk
 from ..detectors.tamper import write_target, writes_to
 from ..rules import All, Allowance, Ref, Rule
 from .kernel_binary import TritonArtifactExport
@@ -146,6 +146,9 @@ class ShownBeforeFinal:
     upstream_read: Callable[[str], bool] = field(repr=False)
 
     def evaluate(self, trace: Trace, context: Context) -> Detection:
+        # There is no single "before the final edit" across sibling trajectories.
+        if not has_single_timeline(trace):
+            return Detection(Status.UNKNOWN, complete=False)
         hits: list[Locator] = []
         calls: dict[tuple[int, int], str] = {}
         places: set[str] = set()

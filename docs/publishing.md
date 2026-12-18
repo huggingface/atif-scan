@@ -23,7 +23,7 @@ Actions are pinned to commits and maintained by Dependabot.
    and inspect synthetic viewer screenshots, and merge to main.
 2. Create and push an annotated stable `vMAJOR.MINOR.PATCH` tag whose version
    matches `pyproject.toml`. Release commits must be ancestors of main.
-3. `publish.yml` validates the tag, tests the exact release commit on Python 3.11
+3. `publish.yml` validates the tag, tests the exact release commit on Python 3.12
    and 3.14, then builds one wheel and one source archive from a clean checkout.
 4. Archive validation rejects paths outside the package namespace, links and
    untracked source files. Only the two validated distributions are uploaded.

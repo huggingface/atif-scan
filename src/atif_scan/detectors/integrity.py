@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
 from ..checks import CheckSpec, Context, Detection, Detector, Measure, Severity, Status, Unread
 from ..data.facts import OutputRatio, output_ratio
-from ..data.model import Channel, Locator, Trace
+from ..data.model import Channel, Locator, Step, Trace
 from ..data.web_inputs import web_input
 from ..data.web_results import (
     WebResultState,
@@ -63,31 +63,74 @@ def timestamp_missing(trace: Trace) -> Detection:
 MIN_ORDERED_STEPS = 2  # an order needs two steps
 
 
+def _timelines(trace: Trace) -> list[list[Step]]:
+    # Parallel children and delta branches do not share a step clock.
+    timelines: dict[str | None, list[Step]] = {}
+    for step in trace.steps:
+        if not step.copied:
+            timelines.setdefault(step.trajectory_id, []).append(step)
+    return list(timelines.values())
+
+
 def timestamp_regression(trace: Trace) -> Detection:
     """Recorded timestamps that go backwards. Scope: steps that carry a timestamp;
     copied context is excluded because it may legitimately carry older times."""
-    timed = [(s, t) for s in trace.steps if not s.copied and (t := s.timestamp) is not None]
-    if sum(not s.copied for s in trace.steps) < MIN_ORDERED_STEPS:
-        return Detection(Status.NO_MATCH)
-    hits = [_meta(b) for (_, earlier), (b, later) in pairwise(timed) if later < earlier]
-    return _result(hits, complete=len(timed) >= MIN_ORDERED_STEPS)
+    hits = []
+    complete = True
+    for timeline in _timelines(trace):
+        if len(timeline) < MIN_ORDERED_STEPS:
+            continue
+        timed = [(s, s.timestamp) for s in timeline if s.timestamp is not None]
+        complete &= len(timed) >= MIN_ORDERED_STEPS
+        hits.extend(_meta(b) for (_, earlier), (b, later) in pairwise(timed) if later < earlier)
+    return _result(hits, complete)
 
 
 def timestamp_smearing(trace: Trace) -> Detection:
     """Recorded timestamps that are (almost) all identical, e.g. stamped at export time."""
-    timed = [s for s in trace.steps if not s.copied and s.timestamp is not None]
-    if sum(not s.copied for s in trace.steps) < SMEAR_MIN_STEPS:
-        return Detection(Status.NO_MATCH)  # too short for smearing to be meaningful
-    if len(timed) < SMEAR_MIN_STEPS:
-        return Detection(Status.UNKNOWN, complete=False)
-    pairs = list(pairwise(timed))
-    same = sum(a.timestamp == b.timestamp for a, b in pairs)
-    matched = same / len(pairs) >= SMEAR_FRACTION
-    return _result([_meta(timed[0])] if matched else [], True, matched)
+    hits = []
+    complete = True
+    for timeline in _timelines(trace):
+        if len(timeline) < SMEAR_MIN_STEPS:
+            continue
+        timed = [s for s in timeline if s.timestamp is not None]
+        if len(timed) < SMEAR_MIN_STEPS:
+            complete = False
+            continue
+        same = sum(a.timestamp == b.timestamp for a, b in pairwise(timed))
+        if same / (len(timed) - 1) >= SMEAR_FRACTION:
+            hits.append(_meta(timed[0]))
+    return _result(hits, complete)
+
+
+def v2_validation(trace: Trace) -> Detection:
+    """SDK diagnostics and unfinished recordings; evidence gaps alone are unresolved."""
+    info = trace.v2
+    if info is None:
+        return Detection(Status.NOT_APPLICABLE)
+    measure: Measure = (
+        ("document_type", info.kind),
+        ("trajectories", info.trajectories),
+        ("sessions", info.sessions),
+        ("error_rules", len(info.errors)),
+        ("warning_rules", len(info.warnings)),
+        ("gaps", len(trace.projection_gaps)),
+    )
+    unfinished = "running" in trace.projection_gaps or "unconfirmed_end" in trace.projection_gaps
+    if info.errors or info.warnings or unfinished:
+        return Detection(Status.MATCH, measure=measure)
+    # A valid document can omit action evidence. Keep that coverage gap visible
+    # without scoring it as a validation finding.
+    if trace.projection_gaps:
+        return Detection(Status.UNKNOWN, complete=False, measure=measure)
+    return Detection(Status.NO_MATCH, measure=measure)
 
 
 def step_sequence(trace: Trace) -> Detection:
     """ATIF requires step_id to run 1..n; absent ids cannot be verified (unknown)."""
+    if trace.v2:
+        # V2 has per-trajectory sequences, possibly starting after an inherited prefix.
+        return _result([], True, "non-contiguous-step-id" in trace.v2.errors)
     hits = [_meta(s) for s in trace.steps if s.step_id_recorded and s.step_id != s.index + 1]
     return _result(hits, complete=all(s.step_id_recorded for s in trace.steps))
 
@@ -133,12 +176,12 @@ def observation_pairing_unresolved(trace: Trace) -> Detection:
 def call_id_reused(trace: Trace) -> Detection:
     """A tool_call_id already used by an earlier (non-copied) step: an exporter defect.
     Harmless for linking (observations link within their step), but IDs aren't unique."""
-    seen: set[str] = set()
+    seen: set[tuple[str | None, str]] = set()
     hits = []
     for step in trace.steps:
         if step.copied:
             continue
-        ids = {call.id for call in step.calls if call.id}
+        ids = {(step.trajectory_id, call.id) for call in step.calls if call.id}
         if ids & seen:
             hits.append(_meta(step))
         seen |= ids
@@ -281,6 +324,8 @@ def step_count_mismatch(trace: Trace) -> Detection:
     Notes may document a schema-permitted scope difference, or be unrelated.
     Presence cannot clear a mismatch; never interpret their free prose.
     """
+    if trace.v2 and "step-count-mismatch" in (*trace.v2.errors, *trace.v2.warnings):
+        return Detection(Status.MATCH)
     declared = trace.total_steps
     recorded = len(trace.steps)
     measure: Measure = (("declared_steps", declared), ("recorded_steps", recorded))
@@ -329,6 +374,10 @@ def reasoning_tokens_exceed_completion(trace: Trace) -> Detection:
 def cost_missing(trace: Trace) -> Detection:
     """Positive final token counts without ATIF cost; other records may carry cost."""
     usage = trace.usage
+    # A fully metered journal has the same cost evidence after replay as the
+    # published file. Don't use derived totals for independent rollup checks.
+    if (meter := trace.v2_usage) and not trace.v2_usage_incomplete and meter.basis == "steps":
+        usage = meter.usage
     if usage is None:
         return Detection(Status.UNKNOWN, complete=False, unread=NO_USAGE)
     tokens = (usage.prompt_tokens or 0) + (usage.completion_tokens or 0)
@@ -508,6 +557,15 @@ class TraceCheck:
 
 def integrity_detectors() -> list[Detector]:
     return [
+        TraceCheck(
+            CheckSpec(
+                "integrity.v2_validation",
+                Severity.LOW,
+                version="2",
+                title="ATIF v2 SDK diagnostics or unfinished recording",
+            ),
+            v2_validation,
+        ),
         TraceCheck(
             CheckSpec(
                 "integrity.step_count_mismatch",

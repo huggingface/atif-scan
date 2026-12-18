@@ -20,7 +20,7 @@ from .summary import (
     summary_head_lines,
     summary_tail_lines,
 )
-from .text import _cited, citation_lines, counts, coverage_notice, footer, headline, where
+from .text import _cited, citation_lines, counts, coverage_notice, footer, headline, v2_line, where
 from .text import tally as _tally
 from .text import unresolved as _unresolved
 
@@ -86,6 +86,8 @@ def _print_heading(console: Console, item: Doc) -> None:
     console.print(Text(item["input_id"], style="bold"), Text(headline(item), style=style))
     if shape := counts(item):
         console.print(Text(shape, style="dim"))
+    if wire := v2_line(item):
+        console.print(Text(wire, style="dim"))
     if usage := ptc_line(item.get("ptc_usage")):
         console.print(Text(usage, style="dim"))
     if note := ending_note(item):
