@@ -42,13 +42,17 @@ import shutil
 import sys
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..data.jsonval import JsonObject, as_list, as_object, as_str
+from ..data.loader import read_bytes
+from ..reader import is_v2, load_bytes
 from ..review.answers import MAX_READ, parse_answer
 from ..review.catalogue import BY_ID
+from ..review.prompts import trace_digest
 from .fast_agent import expected_instruction, run_go
 from .images import ImageChecker
 
@@ -60,6 +64,9 @@ SERVER = "atif_scan.review.inspect_server"
 REASON_CHARS = 300
 _LOG_LOCK = threading.Lock()
 REVIEW_MAX_BYTES = 32 * 1024 * 1024  # as review.coverage
+NO_DIGEST = "no valid trajectory digest for --inspect-tool (regenerate the review bundle)"
+type TraceBinding = tuple[Path, str | None]
+type ReviewQuestion = tuple[Path, JsonObject]
 # The answering run stopped without answering: the provider's reason, not a bad reply.
 # fast-agent then reports only that the reply didn't match the schema, which reads like a
 # model formatting error and hides that the question went unanswered.
@@ -159,6 +166,22 @@ def server_command(
     return shlex.join([*uv, "python", "-m", SERVER, *bound])
 
 
+class _BindingError(ValueError):
+    """Fixed diagnostics safe to print without trace data."""
+
+
+def _inspection_binding(metadata: JsonObject) -> TraceBinding:
+    trace = as_str(metadata.get("trace_path"))
+    if not trace or not Path(trace).is_file():
+        raise _BindingError("no local trajectory for --inspect-tool")
+    digest = None
+    if metadata.get("trace_format") == "atif_v2":
+        digest = as_str(metadata.get("digest"))
+        if not digest or not re.fullmatch(r"[0-9a-f]{16}", digest):
+            raise _BindingError(NO_DIGEST)
+    return Path(trace), digest
+
+
 def _command(
     args: argparse.Namespace,
     meta: Path,
@@ -168,18 +191,12 @@ def _command(
     """`fast-agent go`'s arguments for one question, or why it can't be asked."""
     extra: list[str] = []
     if args.inspect_tool:
-        trace = as_str(metadata.get("trace_path"))
-        if not trace or not Path(trace).is_file():
-            return "no local trajectory for --inspect-tool"
-        digest = (
-            as_str(metadata.get("digest")) if metadata.get("trace_format") == "atif_v2" else None
-        )
-        if metadata.get("trace_format") == "atif_v2" and not re.fullmatch(
-            r"[0-9a-f]{16}", digest or ""
-        ):
-            return "no valid trajectory digest for --inspect-tool"
+        try:
+            trace, digest = _inspection_binding(metadata)
+        except _BindingError as exc:
+            return str(exc)
         # Keep the inspection tools available beyond the first tool round.
-        server = server_command(trace, images, expected_digest=digest)
+        server = server_command(str(trace), images, expected_digest=digest)
         extra = ["--structured-tool-policy", "always", "--stdio", server]
     return [
         *("--model", args.model, "--no-shell", "--no-subagents", "--quiet"),
@@ -322,10 +339,11 @@ def _validated_reply(stdout: str, metadata: JsonObject) -> str | None:
     return None
 
 
-def _failed(bundle: Path, meta: Path, why: str) -> bool:
+def _failed(bundle: Path, meta: Path, why: str, *, show_reason: bool = False) -> bool:
     with _LOG_LOCK, (bundle / "ask-errors.log").open("a") as log:
         log.write(f"{meta}\t{why}\n")
-    print(f"failed    {meta}", file=sys.stderr)
+    detail = f": {why}" if show_reason else ""
+    print(f"failed    {meta}{detail}", file=sys.stderr)
     return False
 
 
@@ -340,35 +358,74 @@ def _check(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         parser.error("--image-model needs --inspect-tool (the judge reads transcripts with it)")
 
 
-def _trace_paths(todo: list[Path]) -> list[Path]:
-    """The distinct local trajectories behind these questions (unreadable metadata and
-    missing files are skipped: those questions fail on their own)."""
-    paths: list[Path] = []
+def _image_targets(
+    args: argparse.Namespace, todo: list[Path]
+) -> dict[TraceBinding, list[ReviewQuestion]]:
+    """Group valid question metadata by complete binding, not just by path."""
+    targets: dict[TraceBinding, list[ReviewQuestion]] = {}
     for meta in todo:
         try:
-            trace = as_str(_metadata(meta).get("trace_path"))
+            metadata = _metadata(meta)
         except (OSError, ValueError, RecursionError):
+            _failed(args.questions, meta, "invalid question metadata")
             continue
-        if trace and Path(trace).is_file() and Path(trace) not in paths:
-            paths.append(Path(trace))
-    return paths
+        try:
+            binding = _inspection_binding(metadata)
+        except _BindingError as exc:
+            _failed(args.questions, meta, str(exc), show_reason=True)
+            continue
+        targets.setdefault(binding, []).append((meta, metadata))
+    return targets
 
 
-def transcribe(args: argparse.Namespace, todo: list[Path]) -> ImageChecker:
-    """Transcribe every inline image of the traces to be reviewed (stored, each once)."""
+def _bound_image_bytes(trace: Path, digest: str | None) -> bytes:
+    """Check the review binding on the exact bytes used to extract attachments."""
+    try:
+        data = read_bytes(trace)
+        v2 = is_v2(data)
+        observed = trace_digest(load_bytes(data)) if v2 and digest is not None else None
+    except (ValueError, RecursionError):
+        raise _BindingError("unreadable trajectory for image transcription") from None
+    if v2 and digest is None:
+        raise _BindingError(NO_DIGEST)
+    if digest != observed:
+        raise _BindingError("stale review trajectory (regenerate the review bundle)")
+    return data
+
+
+def transcribe(
+    args: argparse.Namespace, todo: list[Path]
+) -> tuple[ImageChecker, list[ReviewQuestion]]:
+    """Transcribe bound traces only; rejected questions must not be sent to the judge."""
     images = ImageChecker(args.image_model, command=tuple(shlex.split(args.fast_agent)))
     print(
         f"atif-scan hunt: --image-model sends the traces' images to '{args.image_model}' "
         "via fast-agent, for transcription",
         file=sys.stderr,
     )
-    totals: dict[str, int] = {}
-    for trace in _trace_paths(todo):
-        for key, value in images.transcribe_trace(trace).items():
-            totals[key] = totals.get(key, 0) + (value if isinstance(value, int) else 0)
+    approved: list[ReviewQuestion] = []
+    totals: Counter[str] = Counter()
+    for binding, questions in _image_targets(args, todo).items():
+        try:
+            report = images.transcribe_trace(_bound_image_bytes(*binding))
+        except _BindingError as exc:
+            for meta, _ in questions:
+                _failed(args.questions, meta, str(exc), show_reason=True)
+            continue
+        totals.update({key: value for key, value in report.items() if isinstance(value, int)})
+        approved.extend(questions)
     counts = " · ".join(f"{k} {v}" for k, v in totals.items()) or "no images"
     print(f"images: {counts} ({images.summary()})", file=sys.stderr)
-    return images
+    return images, approved
+
+
+def _run_questions(args: argparse.Namespace, todo: list[Path]) -> int:
+    with ThreadPoolExecutor(args.jobs) as pool:
+        if not args.image_model:
+            return sum(pool.map(lambda meta: answer(args, meta), todo))
+        images, approved = transcribe(args, todo)
+        # Keep using the exact metadata that authorized transmission.
+        return sum(pool.map(lambda item: _answer(args, item[0], item[1], images), approved))
 
 
 def main(argv: list[str]) -> int:
@@ -387,9 +444,8 @@ def main(argv: list[str]) -> int:
         return 0
     if not todo:
         return 0
-    images = transcribe(args, todo) if args.image_model else None
-    with ThreadPoolExecutor(args.jobs) as pool:
-        results = list(pool.map(lambda meta: answer(args, meta, images), todo))
-    print(f"answered {sum(results)} · failed {results.count(False)}", file=sys.stderr)
+    answered = _run_questions(args, todo)
+    failed = len(todo) - answered
+    print(f"answered {answered} · failed {failed}", file=sys.stderr)
     print(f"next: atif-scan <same inputs> --answers {args.questions} --brief", file=sys.stderr)
-    return 1 if not all(results) else 0
+    return 1 if failed else 0

@@ -47,11 +47,14 @@ def _empty(content: Content) -> bool:
 def _no_contents(step: Step, call: ToolCall) -> bool:
     results = step.results_for(call)
     if results:
-        return all(_empty(o.content) or runner_status_only(o.content) for _, o in results)
+        return all(
+            not o.content_recorded or _empty(o.content) or runner_status_only(o.content)
+            for _, o in results
+        )
     # Unlinked readable or unsupported content is not proof nothing was emitted.
     linked_elsewhere = {index for other in step.calls for index, _ in step.results_for(other)}
     return all(
-        _empty(o.content)
+        not o.content_recorded or _empty(o.content)
         for index, o in enumerate(step.observations)
         if index not in linked_elsewhere
     )

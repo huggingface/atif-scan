@@ -26,8 +26,9 @@ from test_inspect_mcp import RecordingServer
 from atif_scan.cli import hunt, images
 from atif_scan.cli.fast_agent import INSTRUCTION, PTC_BATCHING_NOTE, PTC_BATCHING_NOTE_TEMPLATE
 from atif_scan.evidence.transcripts import STORE_VERSION, TranscriptStore, model_key, stored_path
+from atif_scan.reader import load_bytes
 from atif_scan.review.catalogue import BY_ID
-from atif_scan.review.prompts import schema
+from atif_scan.review.prompts import schema, trace_digest
 
 SERVER = "atif_scan.review.inspect_server"
 MODEL = "vision-model"
@@ -131,7 +132,7 @@ def test_the_server_reads_its_arguments(server, tmp_path):
     assert server["_arguments"](["t.json"]).image_model is None
 
 
-def bundle(tmp_path: Path, trace: Path, questions: int = 2) -> Path:
+def bundle(tmp_path: Path, trace: Path, questions: int = 2, **binding: object) -> Path:
     root = tmp_path / "bundle"
     (root / "schemas").mkdir(parents=True)
     (root / "index.jsonl").write_text("")
@@ -145,6 +146,7 @@ def bundle(tmp_path: Path, trace: Path, questions: int = 2) -> Path:
             "version": question.version,
             "input_id": f"input-{n}",
             "trace_path": str(trace),
+            **binding,
         }
         (folder / "hack_hunt.json").write_text(json.dumps(meta))
         (folder / "hack_hunt.md").write_text("Synthetic prompt")
@@ -183,6 +185,149 @@ def test_hunt_transcribes_each_image_once_then_binds_the_judge(tmp_path, monkeyp
     # Answered again (--force): stored transcripts are reused, nothing is re-sent.
     assert hunt.main([*argv, "--image-model", MODEL, "--force"]) == 0
     assert len(sent) == 3
+
+
+def _v2_bytes(seed: int = 1) -> bytes:
+    session = {"session_id": "synthetic-session"}
+    traj = {**session, "trajectory_id": "synthetic-trajectory"}
+    records = [
+        {"type": "meta", "meta": {"schema_version": "ATIF-v2.0", "document_type": "trajectories"}},
+        {"type": "session", **session, "session": {}},
+        {
+            "type": "trajectory",
+            **traj,
+            "trajectory": {"agent": {"name": "synthetic"}, "status": "completed"},
+        },
+        {
+            "type": "step",
+            **traj,
+            "step": {
+                "step_id": 1,
+                "source": "user",
+                "content": [
+                    {"type": "image", "source": {"uri": uri(png(seed)), "media_type": "image/png"}}
+                ],
+            },
+        },
+    ]
+    return "".join(json.dumps(record) + "\n" for record in records).encode()
+
+
+@pytest.fixture
+def models(tmp_path, monkeypatch):
+    sent, asked = [], []
+
+    def image_model(executable, command, timeout=None):
+        sent.append(Path(command[command.index("--attach") + 1]).read_bytes())
+        return subprocess.CompletedProcess(command, 0, reply("synthetic transcription"), "")
+
+    def judge(executable, command):
+        asked.append(command)
+        return subprocess.CompletedProcess(command, 0, json.dumps(ANSWER), "")
+
+    monkeypatch.setenv("ATIF_SCAN_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(images, "run_go", image_model)
+    monkeypatch.setattr(hunt, "run_go", judge)
+    monkeypatch.setattr(hunt.shutil, "which", lambda _: "synthetic-runner")
+    return sent, asked
+
+
+def _hunt_images(root: Path) -> int:
+    return hunt.main(
+        ["--model", "judge", "--questions", str(root), "--inspect-tool", "--image-model", MODEL]
+    )
+
+
+@pytest.mark.parametrize(
+    ("binding", "reason"),
+    [
+        ({"trace_format": "atif_v2", "digest": "0" * 16}, "stale"),
+        ({"trace_format": "atif_v2", "digest": "not-a-digest"}, "valid trajectory digest"),
+        ({"trace_format": "atif_v2", "digest": 123}, "valid trajectory digest"),
+        ({"trace_format": "atif_v2"}, "valid trajectory digest"),
+        ({}, "valid trajectory digest"),
+    ],
+)
+def test_no_models_called_for_unbound_v2_images(tmp_path, models, binding, reason, capsys):
+    path = tmp_path / "renamed.json"  # detection must use the bytes, not the extension
+    path.write_bytes(_v2_bytes())
+    root = bundle(tmp_path, path, questions=1, **binding)
+    status = _hunt_images(root)
+    assert models == ([], [])
+    assert status == 1
+    assert not list(root.glob("*/*.answer.json"))
+    assert reason in (root / "ask-errors.log").read_text()
+    assert reason in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("replacement_format", ["atif_v1", "atif_v2"])
+def test_no_models_called_after_a_v2_trace_is_replaced(tmp_path, models, replacement_format):
+    path = tmp_path / "trajectory.atif.jsonl"
+    original = _v2_bytes()
+    root = bundle(
+        tmp_path,
+        path,
+        questions=1,
+        trace_format="atif_v2",
+        digest=trace_digest(load_bytes(original)),
+    )
+    replacement = (
+        trajectory(tmp_path).read_bytes() if replacement_format == "atif_v1" else _v2_bytes(2)
+    )
+    path.write_bytes(replacement)
+    status = _hunt_images(root)
+    assert models == ([], [])
+    assert status == 1
+    assert "stale" in (root / "ask-errors.log").read_text()
+
+
+def test_a_current_question_does_not_validate_a_stale_question_on_the_same_path(tmp_path, models):
+    path = tmp_path / "trajectory.atif.jsonl"
+    original = _v2_bytes()
+    current = original.replace(b'{"type": "meta"', b'{"type":"meta"', 1)
+    path.write_bytes(current)  # same projected steps and images, different wire bytes
+    digest = trace_digest(load_bytes(current))
+    root = bundle(tmp_path, path, trace_format="atif_v2", digest=digest)
+    stale = root / "input-0" / "hack_hunt.json"
+    stale_meta = json.loads(stale.read_text())
+    stale_meta["digest"] = trace_digest(load_bytes(original))
+    stale.write_text(json.dumps(stale_meta))
+
+    assert _hunt_images(root) == 1
+    sent, [command] = models
+    assert sent == [png(1)]
+    server_args = shlex.split(command[command.index("--stdio") + 1])
+    assert server_args[server_args.index("--expect-digest") + 1] == digest
+    assert (root / "input-1" / "hack_hunt.answer.json").is_file()
+    assert not stale.with_suffix(".answer.json").exists()
+    assert "stale" in (root / "ask-errors.log").read_text()
+
+
+def test_only_the_verified_v2_snapshot_is_sent(tmp_path, monkeypatch, models):
+    path = tmp_path / "trajectory.atif.jsonl"
+    data = _v2_bytes()
+    path.write_bytes(data)
+    replacement = tmp_path / "replacement.atif.jsonl"
+    replacement.write_bytes(_v2_bytes(2))
+    digest = trace_digest(load_bytes(data))
+    root = bundle(tmp_path, path, questions=1, trace_format="atif_v2", digest=digest)
+    open_path = Path.open
+
+    def replace_after_open(self, *args, **kwargs):
+        handle = open_path(self, *args, **kwargs)
+        if self == path and replacement.exists():
+            replacement.replace(path)
+        return handle
+
+    # Changing the file after the verifying read starts must not change its payloads.
+    monkeypatch.setattr(Path, "open", replace_after_open)
+    args = hunt._parser().parse_args(
+        ["--model", "judge", "--questions", str(root), "--inspect-tool", "--image-model", MODEL]
+    )
+    [meta] = root.glob("input-*/hack_hunt.json")
+    _, approved = hunt.transcribe(args, [meta])  # MCP independently rechecks at startup
+    assert models == ([png(1)], [])
+    assert len(approved) == 1
 
 
 def test_image_model_needs_the_inspection_tool(tmp_path, monkeypatch, capsys):

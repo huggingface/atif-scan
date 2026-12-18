@@ -88,6 +88,26 @@ def test_local_expansion_collapses_only_same_stem(tmp_path, consolidated):
     assert resolve([str(tmp_path)], pattern="trajectory.json")[0].local == v1
 
 
+def test_explicit_pattern_keeps_both_same_stem_variants(tmp_path, consolidated):
+    batch = "a/trajectory.atif.jsonl"
+    event = "a/trajectory.atif-e.jsonl"
+    expected = [event, batch]
+    put(tmp_path, batch, consolidated)
+    put(tmp_path, event, JOURNAL)
+    fs = FS({f"{ROOT}/{batch}": consolidated, f"{ROOT}/{event}": JOURNAL})
+    url = f"hf://{ROOT}"
+    pattern = "*.jsonl"
+
+    for value in (str(tmp_path), url):
+        assert [s.label for s in resolve([value], pattern=pattern, fs=fs)] == expected
+        card = inspect_listing(list_input(value, fs), pattern, 1)
+        assert card["would_scan"]["total"] == 2
+    dest, counts = sync_remote(url, tmp_path / "sync", pattern=pattern, fs=fs)
+    assert counts["failed"] == 0
+    assert [s.label for s in resolve([str(dest)], pattern=pattern)] == expected
+    assert [s.label for s in resolve([str(dest)])] == ["a"]
+
+
 def test_task_from_trial_dir_does_not_use_v2_filename(tmp_path):
     put(tmp_path, f"{TRIAL}/agent/not_a_task__99.atif-e.jsonl", JOURNAL)
     (source,) = resolve([str(tmp_path)])
@@ -247,6 +267,67 @@ def test_harbor_downloads_and_local_rescans_use_same_v2_file(tmp_path, consolida
     assert source.meta["reward"] == 1
     assert fetch(cli, JOB, [ROW], tmp_path, full)[TRIAL_ID] == path
     assert cli.downloads == 1
+
+
+@pytest.mark.parametrize(
+    ("direct", "agent", "winner"),
+    [
+        (".atif.jsonl", ".atif-e.jsonl", "trajectory.atif.jsonl"),
+        (".atif-e.jsonl", ".atif.jsonl", "agent/trajectory.atif.jsonl"),
+        (".atif.jsonl", ".atif.jsonl", "trajectory.atif.jsonl"),
+    ],
+)
+def test_harbor_trial_rescan_collapses_direct_and_agent_copies(
+    tmp_path, consolidated, direct, agent, winner
+):
+    class SplitTrial(Harbor):
+        @override
+        def run(self, *args: str) -> str:
+            self.downloads += 1
+            folder = Path(args[args.index("-o") + 1]) / TRIAL
+            put(folder, f"trajectory{direct}", JOURNAL if "-e.jsonl" in direct else consolidated)
+            put(
+                folder, f"agent/trajectory{agent}", JOURNAL if "-e.jsonl" in agent else consolidated
+            )
+            return ""
+
+    cli = SplitTrial(consolidated)
+    dest = tmp_path / "mirror"
+    path = fetch(cli, JOB, [ROW], dest, False)[TRIAL_ID]
+    trial = dest / TRIAL
+    assert path == trial / winner
+    save_listing(dest, JOB, {}, [ROW])
+    (source,) = resolve([str(dest)])
+    assert source.local == path
+    assert source.meta["reward"] == 1
+    files = {
+        f"{ROOT}/{f.relative_to(dest).as_posix()}": f.read_bytes()
+        for f in dest.rglob("*")
+        if f.is_file()
+    }
+    (remote,) = resolve([f"hf://{ROOT}"], fs=FS(files))
+    assert remote.label == source.label
+    assert remote.meta["reward"] == 1
+    assert kind(remote) == kind(source)
+    card = inspect_listing(list_input(str(dest)), DEFAULT_PATTERN, 1)
+    assert card["selection_basis"] == "filename_pattern_before_receipt_recognition"
+    assert card["would_scan"]["total"] == 2
+
+    direct_file = trial / f"trajectory{direct}"
+    agent_file = trial / f"agent/trajectory{agent}"
+    explicit = resolve([str(direct_file), str(agent_file)])
+    assert [s.local for s in explicit] == [direct_file, agent_file]
+    assert {s.local for s in resolve([str(dest)], pattern="*.jsonl")} == {direct_file, agent_file}
+
+    # Only the saved trial's direct and agent copies are aliases. Other folders,
+    # including an unlisted lookalike and another subfolder of the trial, are not.
+    extras = {
+        put(dest, "unlisted__B/trajectory.atif.jsonl", consolidated),
+        put(dest, "unlisted__B/agent/trajectory.atif-e.jsonl", JOURNAL),
+        put(trial, "other/trajectory.atif-e.jsonl", JOURNAL),
+        put(trial, "agent/independent.atif-e.jsonl", JOURNAL),
+    }
+    assert {s.local for s in resolve([str(tmp_path)])} == {path, *extras}
 
 
 def test_harbor_refresh_cannot_fall_back_to_a_stale_journal(tmp_path, consolidated):

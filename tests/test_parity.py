@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from test_image_model import png, uri
 from test_ptc_ledger import dispatch, recorded
 from test_v2_projection_ledger import _records, extension
 from test_v2_reader import EVENTS, _replayed
@@ -180,3 +181,213 @@ def test_unreadable_inputs_and_cli_errors_are_private(tmp_path, capsys):
         main(["parity", "a", "b", f"--{PRIVATE}"])
     out, err = capsys.readouterr()
     assert not out and PRIVATE not in err
+
+
+def _receipt(text: str, *, media=False, shortened=False, missing=False, inline=False):
+    rows = [json.loads(line) for line in _replayed().splitlines()]
+    action = next(r["step"]["actions"][0] for r in rows if r.get("step", {}).get("actions"))
+    part = {"type": "text", "text": text}
+    if shortened:
+        part["modified_fields"] = {"text": {"truncation": {"strategy": "head"}}}
+    action["output"] = [part]
+    if media or inline:
+        ref = uri(png()) if inline else f"blobs/{PRIVATE}"
+        action["output"].append(
+            {"type": "image", "source": {"media_type": "image/png", "uri": ref}}
+        )
+    if missing:
+        action.pop("output")
+        action["errored"] = True
+    return _wire(rows)
+
+
+@pytest.mark.parametrize("partial", [{"media": True}, {"shortened": True}])
+def test_partial_receipt_compares_visible_text_but_never_clears_parity(tmp_path, capsys, partial):
+    left = _receipt(PRIVATE, **partial)
+    right = _receipt("other", **partial)
+    changed = _run(tmp_path, capsys, left, right)
+    assert changed["differences"]["outputs"] == [1]
+    assert "outputs_coverage" not in changed["differences"]
+    for side in ("left", "right"):
+        assert changed[side]["unreadable_steps"] == {"outputs": [2]}
+        assert changed[side]["gaps"]["outputs"] == 1
+    assert changed["warnings"] == ["incomplete_evidence"]
+
+    same = _run(tmp_path, capsys, left, left, expected=2)
+    assert same["result"] == "incomplete" and not same["differences"]
+    assert same["warnings"] == ["incomplete_evidence"]
+
+
+def test_receipt_coverage_is_distinct_from_visible_output_changes(tmp_path, capsys):
+    partial = _receipt(PRIVATE, media=True)
+    full = _receipt(PRIVATE)
+    doc = _run(tmp_path, capsys, partial, full)
+    assert doc["differences"]["outputs_coverage"] == [1]
+    assert "outputs" not in doc["differences"]
+    assert doc["right"]["unreadable_steps"] == {}
+    both = _run(tmp_path, capsys, partial, _receipt("other"))["differences"]
+    assert both["outputs"] == both["outputs_coverage"] == [1]
+    missing = _receipt("", missing=True)
+    doc = _run(tmp_path, capsys, missing, missing, expected=2)
+    assert doc["left"]["unreadable_steps"] == {"outputs": [2]}
+    assert doc["left"]["gaps"]["error_outputs"] == 1
+
+
+def test_unreadable_supplied_context_is_located_and_rejected(tmp_path, capsys):
+    raw = _legacy()
+    raw["steps"][0]["message"] = [{"type": "image", "source": {"path": PRIVATE}}]
+    wire = json.dumps(raw).encode()
+    doc = _run(tmp_path, capsys, wire, wire, expected=2)
+    assert doc["left"]["unreadable_steps"] == {"step_text": [1]}
+    assert doc["result"] == "incomplete"
+
+
+def test_v1_plain_tool_input_is_not_a_missing_argument(tmp_path, capsys):
+    raw = _legacy()
+    call = raw["steps"][1]["tool_calls"][0]
+    call.update(function_name="apply_patch", arguments=PRIVATE)
+    left = json.dumps(raw).encode()
+    call["arguments"] = "other"
+    changed = _run(tmp_path, capsys, left, json.dumps(raw).encode())
+    assert changed["differences"]["arguments"] == [1]
+    assert not changed["warnings"]
+
+
+def test_unavailable_vs_identified_media_alone_is_not_a_payload_difference(tmp_path, capsys):
+    partial = _receipt(PRIVATE, media=True)
+    known = _receipt(PRIVATE, inline=True)
+    doc = _run(tmp_path, capsys, partial, known)
+    assert doc["differences"]["outputs_coverage"] == [1]
+    assert "outputs" not in doc["differences"]
+
+
+def test_missing_arguments_and_unfinished_recordings_cannot_pass(tmp_path, capsys):
+    raw = _legacy()
+    raw["steps"][1]["tool_calls"][0].pop("arguments")
+    wire = json.dumps(raw).encode()
+    doc = _run(tmp_path, capsys, wire, wire, expected=2)
+    assert doc["left"]["unreadable_steps"] == {"arguments": [2]}
+    prefix = b"".join(EVENTS.read_bytes().splitlines(keepends=True)[:-1])
+    doc = _run(tmp_path, capsys, prefix, prefix, expected=2)
+    assert "running" in doc["left"]["projection_gaps"]
+    assert doc["warnings"] == ["incomplete_evidence"]
+
+
+def test_truncated_arguments_warn_without_losing_the_preview(tmp_path, capsys):
+    rows = [json.loads(line) for line in _replayed().splitlines()]
+    action = next(r["step"]["actions"][0] for r in rows if r.get("step", {}).get("actions"))
+    action["modified_fields"] = {"arguments.command": {"truncation": {"strategy": "head"}}}
+    left = _wire(rows)
+    doc = _run(tmp_path, capsys, left, left, expected=2)
+    assert doc["left"]["unreadable_steps"] == {"arguments": [2]}
+    assert doc["left"]["gaps"]["arguments"] == 1
+    doc = _run(tmp_path, capsys, left, _replayed())
+    assert doc["differences"]["arguments_coverage"] == [1]
+    assert "arguments" not in doc["differences"]
+    action["arguments"]["command"] = PRIVATE
+    assert _run(tmp_path, capsys, left, _wire(rows))["differences"]["arguments"] == [1]
+
+
+@pytest.mark.parametrize("omitted", [True, False])
+def test_v1_unavailable_receipt_is_not_an_explicit_empty_result(tmp_path, capsys, omitted):
+    raw = _legacy()
+    result = raw["steps"][1]["observation"]["results"][0]
+    result["content"] = ""
+    empty = json.dumps(raw).encode()
+    result["content"] = None
+    if omitted:
+        result.pop("content")
+    unknown = json.dumps(raw).encode()
+    assert _run(tmp_path, capsys, unknown, unknown, expected=2)["result"] == "incomplete"
+    doc = _run(tmp_path, capsys, unknown, empty)
+    assert doc["differences"]["outputs_coverage"] == [1]
+    assert "outputs" not in doc["differences"]
+    assert doc["right"]["unreadable_steps"] == {}
+
+
+def test_explicitly_withheld_reasoning_does_not_pass(tmp_path, capsys):
+    raw = _legacy()
+    raw["final_metrics"] = {
+        "total_prompt_tokens": 5,
+        "total_completion_tokens": 10,
+        "extra": {"total_reasoning_tokens": 3},
+    }
+    wire = json.dumps(raw).encode()
+    side = _run(tmp_path, capsys, wire, wire, expected=2)["left"]
+    assert side["gaps"]["reasoning_withheld"] == 1
+
+
+@pytest.mark.parametrize(("index", "key"), [(0, "supplied_context"), (2, "agent_text")])
+def test_unreadable_step_media_alone_changes_coverage(tmp_path, capsys, index, key):
+    raw = _legacy()
+    step = raw["steps"][index]
+    step["message"] = [
+        {"type": "text", "text": PRIVATE},
+        {"type": "image", "source": {"path": PRIVATE}},
+    ]
+    left = json.dumps(raw).encode()
+    step["message"] = PRIVATE + "\n"
+    diff = _run(tmp_path, capsys, left, json.dumps(raw).encode())["differences"]
+    assert diff[f"{key}_coverage"]
+    assert key not in diff
+
+
+def test_stripped_media_is_not_evidence_of_a_different_output(tmp_path, capsys):
+    rows = [json.loads(line) for line in _receipt(PRIVATE).splitlines()]
+    action = next(r["step"]["actions"][0] for r in rows if r.get("step", {}).get("actions"))
+    action["modified_fields"] = {"output": {"redactions": [{"strategy": "omitted"}]}}
+    doc = _run(tmp_path, capsys, _wire(rows), _receipt(PRIVATE, inline=True))
+    assert doc["differences"]["outputs_coverage"] == [1]
+    assert "outputs" not in doc["differences"]
+
+
+def test_canonical_only_is_not_raw_argument_evidence(tmp_path, capsys):
+    rows = [json.loads(line) for line in _replayed().splitlines()]
+    action = next(r["step"]["actions"][0] for r in rows if r.get("step", {}).get("actions"))
+    action["canonical"] = {"type": "shell_command", "shell_command": dict(action["arguments"])}
+    action["arguments"]["workdir"] = "/synthetic"
+    raw = _wire(rows)
+    action.pop("arguments")
+    inferred = _wire(rows)
+    diff = _run(tmp_path, capsys, raw, inferred)["differences"]
+    assert diff["arguments_coverage"] == [1]
+    assert "arguments" not in diff
+    assert _run(tmp_path, capsys, inferred, inferred, expected=2)["result"] == "incomplete"
+
+
+def test_shortened_preview_vs_full_is_coverage_not_a_content_conflict(tmp_path, capsys):
+    preview = _receipt("visible", shortened=True)
+    complete = _receipt("visible and longer")
+    diff = _run(tmp_path, capsys, preview, complete)["differences"]
+    assert diff["outputs_coverage"] == [1]
+    assert "outputs" not in diff
+    rows = [json.loads(line) for line in _replayed().splitlines()]
+    action = next(r["step"]["actions"][0] for r in rows if r.get("step", {}).get("actions"))
+    action["modified_fields"] = {"arguments.command": {"truncation": {"strategy": "head"}}}
+    action["arguments"]["command"] = action["arguments"]["command"][:5]
+    diff = _run(tmp_path, capsys, _wire(rows), _replayed())["differences"]
+    assert diff["arguments_coverage"] == [1]
+    assert "arguments" not in diff
+
+
+def test_missing_prompt_and_unresolved_pairings_block_a_pass(tmp_path, capsys):
+    raw = _legacy()
+    raw["steps"].pop(0)
+    wire = json.dumps(raw).encode()
+    assert _run(tmp_path, capsys, wire, wire, expected=2)["left"]["gaps"]["prompt"] == 1
+    raw = _legacy()
+    turn = raw["steps"][1]
+    turn["tool_calls"].append({**turn["tool_calls"][0], "tool_call_id": "other"})
+    turn["observation"]["results"] = [{"content": "unknown association"}]
+    wire = json.dumps(raw).encode()
+    side = _run(tmp_path, capsys, wire, wire, expected=2)["left"]
+    assert side["unreadable_steps"]["unresolved_pairings"] == [2]
+
+
+def test_absent_payload_and_shortened_preview_differ_in_coverage(tmp_path, capsys):
+    rows = [json.loads(line) for line in _receipt(PRIVATE).splitlines()]
+    action = next(r["step"]["actions"][0] for r in rows if r.get("step", {}).get("actions"))
+    action.pop("output")
+    doc = _run(tmp_path, capsys, _wire(rows), _receipt(PRIVATE, shortened=True))
+    assert doc["differences"]["outputs_coverage"] == [1]
+    assert "outputs" not in doc["differences"]

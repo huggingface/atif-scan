@@ -44,6 +44,7 @@ from .harbor.runs import (
     SavedRun,
     errored,
     hub_trial,
+    hub_trial_alternate_folders,
     job_folders,
     listed_without_trajectory,
     reward_lookup,
@@ -469,12 +470,19 @@ def matches_trace(name: str, pattern: str | None) -> bool:
     return trace_variant(name) is not None if pattern is None else fnmatchcase(name, pattern)
 
 
-def selected(listing: Listing, pattern: str | None) -> list[Entry]:
-    """What a scan reads: an explicit file, or preferred copies of matched filenames."""
+def selected(
+    listing: Listing,
+    pattern: str | None,
+    *,
+    alternate_folders: Mapping[str, str] | None = None,
+) -> list[Entry]:
+    """Select all explicit matches, or prefer one copy per stem by default."""
     if not listing.directory:
         return list(listing.entries)
     candidates = [e for e in listing.entries if matches_trace(e.path.rpartition("/")[2], pattern)]
-    preferred = preferred_paths(e.path for e in candidates)
+    if pattern is not None:
+        return candidates
+    preferred = preferred_paths((e.path for e in candidates), alternate_folders=alternate_folders)
     return [e for e in candidates if e.path in preferred]
 
 
@@ -761,7 +769,8 @@ def _listing_sources(
     without one (unavailable, as a harbor:// scan reports them), then untraced trial
     folders recognized through Harbor jobs (`jobs`) or standalone receipts. `before`
     counts the sources already resolved, for positional labels."""
-    entries = selected(listing, pattern)
+    aliases = hub_trial_alternate_folders(saved) if pattern is None else None
+    entries = selected(listing, pattern, alternate_folders=aliases)
     known = attempts(listing)
     ale = known if pattern is None else []
     entries = [e for e in entries if not any(a.replaces(e.path) for a in ale)]

@@ -133,9 +133,15 @@ class ToolCall:
     exact_result: bool = False
     # Static candidates may supply loci to scan without being extra dispatches.
     counts_as_call: bool = True
-    # Legacy dispatches retain only classified fields. Compare their complete JSON
-    # privately without duplicating the payload or treating it as authored input.
+    # Legacy nested dispatches and raw string inputs retain only classified fields.
+    # Compare their values privately without duplicating the payload.
     dispatch_digest: bytes | None = field(default=None, repr=False, compare=False)
+    # A raw preview can be comparable even when the full arguments are unavailable.
+    argument_evidence: Literal["recorded", "partial", "inferred"] = "recorded"
+
+    @property
+    def arguments_incomplete(self) -> bool:
+        return self.argument_evidence != "recorded"
 
     @property
     def result_key(self) -> str:
@@ -157,6 +163,8 @@ class Observation:
     # One terminal capture for all of the step's typed input (a Terminus 2 batch): it
     # records the batch's output, not which call printed what, so it stays unresolved.
     shared_terminal: bool = False
+    # Distinguish a v1 null/omitted output from an unsupported content block.
+    content_recorded: bool = True
     # V1 receipt metadata for parity only. It is not a provider call status.
     is_error: bool | None = field(default=None, repr=False, compare=False)
 

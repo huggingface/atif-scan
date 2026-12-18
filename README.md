@@ -98,17 +98,27 @@ Compare two local files (v1, v2 or journal) without fetching anything, reading
 siblings or running models. JSON only, with no paths, trace text, tool names or
 argument values. `differences` uses one-based **authored turn positions**, not IDs.
 It compares message and reasoning, recorded calls in order (not static guesses),
-available JSON arguments, receipt statuses and linked outputs. A `_coverage` suffix
+available arguments, receipt statuses and linked outputs. A `_coverage` suffix
 marks availability changes rather than differing values. Supplied context is
 compared separately. An insertion can shift later comparisons. Both files get the
 same built-in checks, without task packs, plugins or reward data; check differences
 include status, hit count, completeness and whether a match was expected.
 
-Exit **0** means no observed differences, **1** means differences (including changes
-in coverage or checks), **2** means usage or input error. **Zero does not prove
-parity.** Inspect each side’s `gaps`, `projection_gaps`, `unavailable_metrics` and
-`usage_partial`, plus unknown or incomplete checks. Missing inputs and receipts
-are not reconstructed from program text, and partial usage is a lower bound.
+Unreadable content never silently passes. For example, if a receipt contains text
+and an inaccessible image, parity still compares the text. It reports
+`warnings: ["incomplete_evidence"]` and locates unreadable fields on each side in
+`unreadable_steps` (one-based **document steps**, including supplied context).
+
+- **1**: observed differences, even when evidence is incomplete. Inspect `warnings`
+  as well as `differences`; a preview is not necessarily the full output.
+- **2**: no differences observed but evidence is incomplete (`result: "incomplete"`),
+  or a usage or input error. Unreadable content, missing arguments or receipts,
+  missing prompts, withheld reasoning, unresolved pairings, projection gaps and
+  partial recordings can all prevent a pass.
+- **0**: no observed differences or blocking gaps. **Zero does not prove parity.**
+  Optional metrics and receipt statuses may still be unavailable. Inspect each side’s
+  `gaps`, `projection_gaps`, `unavailable_metrics` and `usage_partial`, plus unknown
+  or incomplete checks. Missing inputs are not reconstructed from program text.
 
 ## Judge Prompts
 

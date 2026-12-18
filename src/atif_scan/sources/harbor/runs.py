@@ -425,6 +425,23 @@ def _saved_file(listing: Listing, path: str) -> tuple[Doc | None, dict[str, Doc]
     return (*saved_listing(data), True)
 
 
+def hub_trial_alternate_folders(saved: dict[str, SavedRun]) -> dict[str, str]:
+    """Locations used by `harbor hub trial download`, scoped to its saved trial rows.
+
+    In a per-trial mirror, `<trial>/agent` and `<trial>` can hold copies of the
+    same stem. Full job downloads (under `job/`) use the archive's agent layout.
+    """
+    aliases = {}
+    for folder, (run, trials) in saved.items():
+        if not run or run.get("source") != "harbor_hub":
+            continue
+        for name, facts in trials.items():
+            if "hub_trial_id" in facts:
+                trial = (PurePosixPath(folder) / name).as_posix()
+                aliases[f"{trial}/agent"] = trial
+    return aliases
+
+
 def _subfolders(listing: Listing, folder: str) -> set[str]:
     """Names of the folders directly inside `folder` ("." is the listing's root)."""
     prefix = "" if folder == "." else folder + "/"

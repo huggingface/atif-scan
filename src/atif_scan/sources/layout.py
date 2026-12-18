@@ -1,7 +1,7 @@
 """Cheap layout inspection: what's under an input, from file names and sizes only.
 
 No trace is read. "Would scan" counts filename-pattern candidates, before any
-receipt-based ALE canonicalization and missing-attempt retention. Harbor markers follow harbor 0.23:
+receipt-based selection or missing-attempt retention. Harbor markers follow harbor 0.23:
 
     job/   job.log config.json lock.json result.json <trial>/...
     trial/ trial.log config.json lock.json result.json [exception.txt]

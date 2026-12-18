@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Iterable, Mapping
     from pathlib import Path
 
 LEGACY_TRACE = "trajectory.json"
@@ -25,23 +25,28 @@ def trace_variant(name: str) -> tuple[str, int] | None:
     return ("trajectory", len(_SUFFIXES)) if name == LEGACY_TRACE else None
 
 
-def preferred_paths(paths: Iterable[str]) -> set[str]:
+def preferred_paths(
+    paths: Iterable[str], *, alternate_folders: Mapping[str, str] | None = None
+) -> set[str]:
     """Keep the best listed path per (parent, stem), and all other paths.
 
-    A listed but unreadable/failed preferred trace still wins. This function does
-    not probe contents, or conflate separate stems or folders.
+    If a known layout aliases two folders, the primary folder wins format ties.
+    An unreadable/failed preferred trace still wins. Nothing opens the files.
     """
-    groups: dict[tuple[str, str], tuple[int, str]] = {}
+    groups: dict[tuple[str, str], tuple[tuple[int, bool], str]] = {}
     other = set()
+    aliases = alternate_folders or {}
     for path in paths:
         folder, _, name = path.rpartition("/")
         if (variant := trace_variant(name)) is None:
             other.add(path)
             continue
         stem, rank = variant
-        key = (folder, stem)
-        if key not in groups or rank < groups[key][0]:
-            groups[key] = rank, path
+        primary = aliases.get(folder, folder)
+        key = (primary, stem)
+        preference = (rank, folder != primary)
+        if key not in groups or preference < groups[key][0]:
+            groups[key] = preference, path
     return other | {path for _, path in groups.values()}
 
 

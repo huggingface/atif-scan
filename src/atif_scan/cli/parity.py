@@ -21,7 +21,8 @@ def main(argv: list[str]) -> int:
         description="Compare two local ATIF recordings by authored turn, recorded calls, "
         "usage, evidence gaps and built-in check results. JSON only, no trace text or paths.",
         epilog="Exit 0: no observed differences (not proof of parity; inspect gaps and "
-        "unknown checks). 1: differences. 2: usage or input error.",
+        "unknown checks). 1: differences. 2: incomplete comparison without observed "
+        "differences, usage or input error.",
         allow_abbrev=False,
         exit_on_error=False,
     )
@@ -44,4 +45,6 @@ def main(argv: list[str]) -> int:
         print("atif-scan parity: cannot compare local ATIF files", file=sys.stderr)
         return 2
     print(report)
+    if doc["result"] == "incomplete":
+        return 2
     return int(bool(doc["differences"]))

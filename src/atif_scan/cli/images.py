@@ -201,12 +201,12 @@ class ImageChecker:
         }
         return {i: ImageReading(a.text, a.legible) for i, a in found}, counts
 
-    def transcribe_trace(self, trajectory: Path) -> Doc:
-        """Have every inline image in a trajectory transcribed (each once; stored answers
+    def transcribe_trace(self, data: bytes) -> Doc:
+        """Transcribe inline images from the selected byte snapshot (each once; stored answers
         are reused), for a judge's read-only `read_media` tool. Counts only: images,
         over_cap, unanswered and one per text_read code. Images past the cap, failed
         calls and types the model can't take stay untranscribed: unread, not clean."""
-        payloads = list(_payloads(trajectory, None).values())
+        payloads = list(_snapshot_payloads(data, None).values())
         sent = payloads[:MAX_IMAGES]
         with ThreadPoolExecutor(JOBS) as pool:
             answers = [a for a in pool.map(lambda m: self._answer(m.digest, m), sent) if a]
@@ -271,11 +271,18 @@ def available(command: tuple[str, ...] = (FAST_AGENT,)) -> bool:
 def _payloads(trajectory: Path | None, wanted: set[str] | None) -> dict[str, Media]:
     """The wanted images' payloads (every one when `wanted` is None), unique, in document
     order, re-read from the trajectory file (capped)."""
-    found: dict[str, Media] = {}
     if trajectory is None:
-        return found
+        return {}
     try:
         data = read_bytes(trajectory)
+    except ValueError:
+        return {}
+    return _snapshot_payloads(data, wanted)
+
+
+def _snapshot_payloads(data: bytes, wanted: set[str] | None) -> dict[str, Media]:
+    found: dict[str, Media] = {}
+    try:
         if is_v2(data):
             from ..reader.images import visible_media  # noqa: PLC0415 - lazy v2 SDK
 
