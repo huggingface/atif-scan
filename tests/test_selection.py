@@ -325,3 +325,57 @@ def test_the_private_desk_starts_with_replaced_trials_as_evidence(tmp_path: Path
     monkeypatch.setattr(browse, "_serve", lambda desk, port: served.append(desk.overview()))
     assert main(["--run", "demo", "--bench-root", str(tmp_path), "--browse", "--no-cache"]) == 0
     assert len(served[0]["trials"]) == 4  # 3 canonical + the replaced original
+
+
+def patch_lineage(root: Path, rep: str, **changes: object) -> None:
+    path = root / "runs" / "replacements" / rep / "receipt.json"
+    receipt = json.loads(path.read_text())
+    receipt["lineage"] |= changes
+    path.write_text(json.dumps(receipt))
+
+
+def killed(job: Path, name: str) -> None:
+    """A trial killed before it wrote any result (config only)."""
+    (job / name).mkdir(parents=True)
+    (job / name / "config.json").write_text(json.dumps({"trial_name": name}))
+
+
+def test_an_interrupted_parent_trial_and_a_missing_attempt_take_their_slots(tmp_path: Path):
+    cohort(tmp_path)
+    killed(tmp_path / "jobs" / "demo-p", "delta__d1")
+    replacement(tmp_path, "demo-rep-001", "delta__d1")
+    patch_lineage(tmp_path, "demo-rep-001", interrupted=True, exception_type="Interrupted")
+    replacement(tmp_path, "demo-rep-002", "alpha__never")
+    patch_lineage(
+        tmp_path,
+        "demo-rep-002",
+        replaced_trial=None,
+        missing_attempt=True,
+        exception_type="NotStarted",
+        failure_phase="not-started",
+    )
+    replacement(tmp_path, "demo-rep-003", "beta__never", runs=False)
+    patch_lineage(tmp_path, "demo-rep-003", replaced_trial=None, missing_attempt=True)
+    sel = replacements(tmp_path, load_run(tmp_path, "demo"))
+    assert sel.role(("demo-p", "delta__d1")) == "replaced"
+    assert sel.role(("demo-rep-001", "delta__001")) == "canonical"
+    assert sel.role(("demo-rep-002", "alpha__002")) == "canonical"
+    assert sel.lineage(("demo-rep-002", "alpha__002"))["replaced_trial"] == "never-started"
+    assert sel.pending == 1  # the unstarted missing attempt
+    rows = {row["id"]: row for row in sel.summary}
+    assert (rows["demo-rep-002"]["task"], rows["demo-rep-002"]["replaced_trial"]) == (
+        "alpha",
+        "never-started",
+    )
+    assert rows["demo-rep-003"]["state"] == "not_started"
+
+
+def test_interrupted_and_missing_attempt_lineage_fail_closed(tmp_path: Path):
+    cohort(tmp_path)
+    replacement(tmp_path, "demo-rep-001", "beta__b1")  # finished, rewarded: never "killed"
+    patch_lineage(tmp_path, "demo-rep-001", interrupted=True)
+    with pytest.raises(ValueError, match="bench_replaced_trial_not_infra"):
+        replacements(tmp_path, load_run(tmp_path, "demo"))
+    patch_lineage(tmp_path, "demo-rep-001", interrupted=None, missing_attempt=True)
+    with pytest.raises(ValueError, match="bench_missing_attempt_lineage"):  # names a trial
+        replacements(tmp_path, load_run(tmp_path, "demo"))
