@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Literal
 from atif_scan.data.credentials import mask
 from atif_scan.data.jsonval import as_list, as_object, as_str, is_object
 from atif_scan.data.loader import freeze_object, parse_calls
-from atif_scan.data.model import Observation, ToolCall
+from atif_scan.data.model import Channel, Content, Observation, ToolCall
 from atif_scan.data.tools import (
     call_fields,
     classify,
@@ -227,22 +227,35 @@ def _target_modified(action: JsonObject, variant: str, key: str) -> bool:
     return "canonical" in modified or variant in modified or _modified(action, f"{variant}.{key}")
 
 
-def _unresolved_input(action: JsonObject, fields: tuple[Field, ...]) -> bool:
+def _empty_terminal_overlay(action: JsonObject, raw: JsonObject, value: str) -> bool:
+    # ATIF 2.0.0 normalizes bash_command but doesn't read Terminus 2 keystrokes.
+    # Its empty command adds no target. Never excuse a competing command key.
+    return (
+        action.get("name") == "bash_command"
+        and value == ""
+        and bool(as_str(raw.get("keystrokes")))
+        and raw.keys().isdisjoint({"command", "CommandLine", "cmd", "script"})
+    )
+
+
+def _unresolved_target(action: JsonObject, fields: tuple[Field, ...]) -> Channel | None:
     canonical = as_object(action.get("canonical"))
     kind = as_str(canonical.get("type")) or ""
     entry = _CANONICAL.get(kind)
     if entry is None:
-        return False
+        return None
     _, key, _ = entry
+    argument = _argument_key(kind, key)
+    channel, _ = classify(argument, "")
     if _target_modified(action, f"canonical.{kind}", key):
-        return True
+        return channel
     raw = action.get("arguments")
     value = as_str(as_object(canonical.get(kind)).get(key))
-    return (
-        is_object(raw)
-        and value is not None
-        and not _target_is_covered(value, _argument_key(kind, key), raw, fields)
-    )
+    if not is_object(raw) or value is None:
+        return None
+    placeholder = kind == "shell_command" and _empty_terminal_overlay(action, raw, value)
+    covered = placeholder or _target_is_covered(value, argument, raw, fields)
+    return None if covered else channel
 
 
 def _native_call(
@@ -260,17 +273,18 @@ def _native_call(
         fields = call_fields(tool, args, name=canonical_name)
     if name == "unknown_tool":
         gaps.add("v2_action_name_unresolved")
-    unresolved = _unresolved_input(action, fields)
-    if unresolved:
+    unresolved = _unresolved_target(action, fields)
+    if unresolved is not None:
         # Disagreement (or incomplete overlap) is a coverage problem, not proof
         # that the normalized target was authored. Keep raw evidence unchanged.
         gaps.add("v2_action_input_unresolved")
+        fields = (*fields, (unresolved, Content(understood=False)))
     incomplete = _incomplete_arguments(action, args)
     if incomplete:
         gaps.add("v2_action_arguments_incomplete")
         fields = (*fields, *computed_fields(tool))
     evidence: Literal["recorded", "partial", "inferred"] = (
-        "partial" if incomplete or unresolved else "recorded"
+        "partial" if incomplete or unresolved is not None else "recorded"
     )
     if args is not None and not is_object(action.get("arguments")):
         evidence = "inferred"

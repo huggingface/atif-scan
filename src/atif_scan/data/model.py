@@ -499,9 +499,13 @@ class Trace:
     def recording_gaps(self) -> bool:
         """Parts of the session aren't in the trace: negatives must not read as clean.
         (`head_missing` isn't one: many exporters simply don't record the prompt.)"""
-        # A missing field on an otherwise intact action is represented by an
+        # A missing or disputed field on an otherwise intact action is represented by an
         # unreadable surface. Only checks needing that surface lose coverage.
-        local = {"v2_action_arguments_incomplete", "v2_action_output_incomplete"}
+        local = {
+            "v2_action_arguments_incomplete",
+            "v2_action_input_unresolved",
+            "v2_action_output_incomplete",
+        }
         return (
             bool(set(self.projection_gaps) - local or self.compacted)
             or self.results_unrecorded

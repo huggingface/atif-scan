@@ -51,10 +51,19 @@ def git(source: Path, *args: str) -> str:
 
 def resolve(source: Path, tag: str) -> Release:
     tag = checked_tag(tag)
-    commit = git(source, "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}").strip()
+    try:
+        commit = git(source, "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}").strip()
+    except subprocess.CalledProcessError as exc:
+        raise ReleaseError(
+            f"cannot resolve {tag} to a commit; push the release tag first "
+            "(see docs/publishing.md). Manual dispatch does not create tags."
+        ) from exc
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ReleaseError("invalid release commit")
-    git(source, "merge-base", "--is-ancestor", commit, "refs/remotes/origin/main")
+    try:
+        git(source, "merge-base", "--is-ancestor", commit, "refs/remotes/origin/main")
+    except subprocess.CalledProcessError as exc:
+        raise ReleaseError("cannot verify release commit is on origin/main") from exc
     document = tomllib.loads(git(source, "show", f"{commit}:pyproject.toml"))
     return Release(tag, commit, project_version(tag, document))
 
