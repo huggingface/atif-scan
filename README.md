@@ -24,6 +24,7 @@ Main features:
 Run the published CLI without cloning:
 
 ```bash
+uvx atif-scan@latest --version
 uvx atif-scan@latest --help
 uvx --from atif-scan@latest atif-inspect --help
 ```

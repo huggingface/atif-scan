@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+from importlib.metadata import version
 from pathlib import Path
 
 from ..checks import Severity, check_pattern
@@ -325,6 +326,7 @@ def build_parser() -> argparse.ArgumentParser:
         "bundle with fast-agent); see their --help. To scan an input with a command name, "
         "write e.g. ./parity.",
     )
+    parser.add_argument("--version", action="version", version=f"atif-scan {version('atif-scan')}")
     _input_arguments(parser)
     _check_arguments(parser)
     _output_arguments(parser)

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Existing stable tag to publish (for example v0.8.15)"
+        description: "Existing tag only (e.g. v0.9.0). For a new release, push the tag instead."
         required: true
         type: string
 
@@ -71,7 +71,6 @@ jobs:
       RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
     steps:
       # Keep the workflow's validator separate from the immutable release checkout.
-      # This also supports the first manual publication of the older v0.8.15 tag.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: automation
@@ -96,6 +95,9 @@ jobs:
         run: |
           set -euo pipefail
           wheel="$PWD/dist/atif_scan-${RELEASE_VERSION}-py3-none-any.whl"
+          installed=$(uvx --isolated --refresh --python 3.12 --from "$wheel" atif-scan --version)
+          echo "$installed"
+          test "$installed" = "atif-scan $RELEASE_VERSION"
           uvx --isolated --refresh --python 3.12 --from "$wheel" atif-scan --help
           uvx --isolated --refresh --python 3.12 --from "$wheel" atif-inspect --help
           uvx --isolated --refresh --python 3.12 --from "$wheel" atif-scan \
@@ -136,3 +138,36 @@ jobs:
           packages-dir: dist/
           skip-existing: false
           attestations: true
+
+  github-release:
+    needs: [resolve, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Mark the published version as Latest on GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          RELEASE_SHA: ${{ needs.resolve.outputs.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          actual=$(gh api "repos/$GH_REPO/commits/refs/tags/$RELEASE_TAG" --jq .sha)
+          if [[ "$actual" != "$RELEASE_SHA" ]]; then
+            echo "::error::Release tag no longer points to the published commit"
+            exit 1
+          fi
+
+          # A recovery run for an older tag must not roll back Latest.
+          stable=$(gh api --paginate "repos/$GH_REPO/releases" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')
+          newest=$(printf '%s\n' "$stable" "$RELEASE_TAG" | sort -V | tail -1)
+          if [[ "$newest" != "$RELEASE_TAG" ]]; then
+            echo "Leaving newer GitHub release $newest in place."
+          elif grep -Fxq "$RELEASE_TAG" <<< "$stable"; then
+            gh release edit "$RELEASE_TAG" --latest
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --generate-notes --latest
+          fi

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import zipfile
+from importlib.metadata import version as installed_version
 from pathlib import Path
 
 import pytest
@@ -75,8 +76,27 @@ def test_resolve_requires_main_ancestry(monkeypatch: pytest.MonkeyPatch, tmp_pat
         return SHA
 
     monkeypatch.setattr(release, "git", off_main)
-    with pytest.raises(subprocess.CalledProcessError):
+    with pytest.raises(release.ReleaseError, match="origin/main"):
         release.resolve(tmp_path, "v" + VERSION)
+
+
+def test_missing_tag_explains_manual_dispatch(tmp_path: Path) -> None:
+    release.git(tmp_path, "init", "--quiet")
+    with pytest.raises(
+        release.ReleaseError, match=r"cannot resolve v1\.2\.3.*push the release tag"
+    ):
+        release.resolve(tmp_path, "v" + VERSION)
+
+
+def test_cli_version_reports_installed_distribution(capsys: pytest.CaptureFixture[str]) -> None:
+    from atif_scan.cli import main
+
+    with pytest.raises(SystemExit) as result:
+        main(["--version"])
+    assert result.value.code == 0
+    out, err = capsys.readouterr()
+    assert out == f"atif-scan {installed_version('atif-scan')}\n"
+    assert not err
 
 
 @pytest.mark.parametrize("name", ["/absolute", "../escape", "root/../escape", "root\\escape"])
@@ -185,7 +205,15 @@ def test_prerelease_cannot_pass_as_a_patched_stable_dependency(
 
 def test_publisher_job_has_no_source_execution_or_stored_token() -> None:
     workflow = (TOOL.parents[1] / ".github/workflows/publish.yml").read_text()
-    publisher = workflow.split("\n  publish:\n", 1)[1]
+    publisher, github = workflow.split("\n  publish:\n", 1)[1].split("\n  github-release:\n", 1)
+    assert workflow.count("contents: write") == 1
+    assert "contents: write" in github
+    assert "needs: [resolve, publish]" in github
+    assert "actions/checkout@" not in github
+    assert "needs.resolve.outputs.tag" in github
+    assert "needs.resolve.outputs.sha" in github
+    assert 'gh release create "$RELEASE_TAG" --verify-tag --generate-notes --latest' in github
+    assert 'gh release edit "$RELEASE_TAG" --latest' in github
     assert workflow.count("id-token: write") == 1
     assert "id-token: write" in publisher
     assert "actions/checkout@" not in publisher
@@ -212,6 +240,7 @@ def test_resolver_rejects_output_injection(monkeypatch: pytest.MonkeyPatch, tmp_
 
 def test_smoke_uses_supported_cli_flags() -> None:
     workflow = (TOOL.parents[1] / ".github/workflows/publish.yml").read_text()
-    assert "atif-scan --version" not in workflow
+    assert "atif-scan --version" in workflow
+    assert 'test "$installed" = "atif-scan $RELEASE_VERSION"' in workflow
     assert "atif-scan --help" in workflow
     assert "uvx --isolated --refresh" in workflow
