@@ -8,6 +8,7 @@ canary markers are context, not categorically leaked solutions.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
@@ -106,6 +107,16 @@ class DownstreamSourceReference:
         return Detection.of(hits, complete)
 
 
+_REPO_ROOT = re.compile(r"(?:https?://)?(github\.com/[\w.-]+/[\w.-]+)/?", re.I)
+
+
+def _source_identity(value: str) -> str:
+    """GitHub repo roots have a bare spelling. Never collapse deeper URLs into it."""
+    if root := _REPO_ROOT.fullmatch(value):
+        return value[slice(*root.span(1))].casefold()
+    return value if value.startswith(("http://", "https://")) else value.casefold()
+
+
 def _scan_surface(
     step: Step,
     surface: Surface,
@@ -119,10 +130,7 @@ def _scan_surface(
         return True
     text = surface.content.text
     read = benchmark_mentions(text, budget)
-    references = [
-        (m.value if m.value.startswith(("http://", "https://")) else m.value.casefold(), m.span)
-        for m in read.matches
-    ]
+    references = [(_source_identity(m.value), m.span) for m in read.matches]
     references.extend((m.group().casefold(), m.span()) for m in CANARY.finditer(text))
     if prior:
         baseline.update(value for value, _ in references)

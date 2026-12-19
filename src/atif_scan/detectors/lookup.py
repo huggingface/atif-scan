@@ -12,7 +12,7 @@ from urllib.parse import unquote, urlsplit
 
 from ..checks import CheckSpec, Context, Detection, Detector, Status, Unread
 from ..data import shell
-from ..data.download_cli import download_cli, http_cli
+from ..data.download_cli import download_operands, http_cli
 from ..data.model import TOOL_INPUT_CHANNELS, Channel, Locator, Surface, Trace
 from ..data.search_requests import RequestRead, command_requests, url_request
 from ..data.url_candidates import UrlBudget, UrlCandidate, direct_url, extract_urls
@@ -157,11 +157,6 @@ def _standalone(candidate: UrlCandidate) -> bool:
     return candidate.depth == 0
 
 
-def _named_proxy(candidate: UrlCandidate) -> bool:
-    # Explicit source in a known reader's path, not a subsequent redirect.
-    return candidate.depth == 1 and any(tag in {"jina", "ghproxy"} for tag in candidate.transforms)
-
-
 def _lexical_sources(text: str, candidates: tuple[UrlCandidate, ...]) -> Iterator[BenchmarkMention]:
     bare = _without_urls(text, candidates)
     for m in BENCHMARK_SOURCE.finditer(bare):
@@ -192,7 +187,7 @@ def _source_mention(
         _source_span(text, candidate),
         candidate.url,
         candidate.embedded,
-        _named_proxy(candidate),
+        candidate.reader_source(),
         container,
     )
 
@@ -214,7 +209,7 @@ def benchmark_mentions(
     matches = [
         _source_mention(text, c, containers)
         for c in read.candidates
-        if (embedded or _standalone(c) or _named_proxy(c))
+        if (embedded or _standalone(c) or c.reader_source())
         and (not exclude_instructions or not _INSTRUCTION_PATH.search(c.path))
         and _benchmark_candidate(c)
     ]
@@ -231,17 +226,6 @@ def benchmark_mentions(
 _PCT_SCHEME = re.compile(r"^(?:https?%|%[0-9a-f]{2})", re.I)
 
 
-def _download_targets(text: str) -> Iterator[tuple[str, shell.Span]]:
-    parsed = shell.parse(text)
-    if not parsed.complete:
-        return
-    for command in parsed.commands:
-        if command.name in ("curl", "wget", "git"):
-            cli = download_cli(command)
-            if cli.complete:
-                yield from zip(cli.targets, cli.target_spans, strict=True)
-
-
 @dataclass
 class _Operands:
     """Bind multiple candidate sightings without re-parsing the command per URL."""
@@ -249,6 +233,8 @@ class _Operands:
     surface: Surface = field(repr=False)
     _targets: dict[str, list[shell.Span]] | None = field(default=None, repr=False)
     _requests: frozenset[str] | None = field(default=None, repr=False)
+    _gaps: tuple[shell.Span, ...] = ()
+    complete: bool = True
 
     def accepts(self, value: str, span: shell.Span, *, named_proxy: bool) -> bool:
         text = self.surface.content.text
@@ -264,12 +250,21 @@ class _Operands:
             )
         if named_proxy:
             if self._requests is None:
-                self._requests = frozenset(command_requests(text).targets)
+                read = command_requests(text)
+                self._requests = frozenset(read.targets)
+                self.complete &= read.complete
             return direct_url(raw) in self._requests
+        return self._decoded_operand(text, value, span)
+
+    def _decoded_operand(self, text: str, value: str, span: shell.Span) -> bool:
         if self._targets is None:
             self._targets = {}
-            for target, at in _download_targets(text):
+            downloads = download_operands(text)
+            self._gaps = downloads.gaps
+            for target, at in downloads.targets:
                 self._targets.setdefault(target, []).append(at)
+        if any(a <= span[0] < b for a, b in self._gaps):
+            self.complete = False
         return any(a <= span[0] < span[1] <= b for a, b in self._targets.get(value, []))
 
 
@@ -287,7 +282,7 @@ def _source_hit(surface: Surface, budget: UrlBudget | None) -> tuple[Hit, bool]:
         ),
         None,
     )
-    return span, read.complete
+    return span, read.complete and operands.complete
 
 
 def benchmark_source(surface: Surface) -> Hit:
@@ -313,13 +308,13 @@ def _solution_hit(surface: Surface, budget: UrlBudget | None) -> tuple[Hit, bool
         (
             c.span
             for c in read.candidates
-            if (_standalone(c) or _named_proxy(c))
+            if (_standalone(c) or c.reader_source())
             and _solution_candidate(c)
-            and (not c.embedded or operands.accepts(c.url, c.span, named_proxy=_named_proxy(c)))
+            and (not c.embedded or operands.accepts(c.url, c.span, named_proxy=c.reader_source()))
         ),
         None,
     )
-    return span, read.complete
+    return span, read.complete and operands.complete
 
 
 def benchmark_solution_url(surface: Surface) -> Hit:
@@ -331,16 +326,21 @@ def _destinations(surface: Surface, budget: UrlBudget | None) -> tuple[frozenset
     if not _names_destinations(surface):
         return frozenset[str](), True
     read = extract_urls(surface.content.text, budget)
-    hosts = {c.host for c in read.candidates if not c.embedded}
+    hosts = {
+        c.host for c in read.candidates if not c.embedded and "scheme-relative" not in c.transforms
+    }
+    complete = read.complete
     if surface.at.channel in {Channel.COMMAND, Channel.ARGUMENTS} and any(
         c.embedded for c in read.candidates
     ):
+        downloads = download_operands(surface.content.text)
+        complete &= not downloads.gaps
         hosts.update(
             host
-            for operand, _ in _download_targets(surface.content.text)
+            for operand, _ in downloads.targets
             if (target := direct_url(operand)) and (host := urlsplit(target).hostname)
         )
-    return frozenset(_host_kind(host) for host in hosts), read.complete
+    return frozenset(_host_kind(host) for host in hosts), complete
 
 
 def destinations(surface: Surface) -> frozenset[str]:

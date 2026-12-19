@@ -85,8 +85,17 @@ def _visible_direct(url: UrlCandidate) -> bool:
     return not url.embedded and "scheme-relative" not in url.transforms
 
 
+def _reader_sources(
+    extraction: UrlExtraction, operands: set[shell.Span]
+) -> tuple[UrlCandidate, ...]:
+    # A named reader is a source-selection action only when its outer URL
+    # was itself requested, not merely mentioned elsewhere on this surface.
+    return tuple(c for c in extraction.candidates if c.span in operands and c.reader_source())
+
+
 def _shell_inputs(text: str, extraction: UrlExtraction) -> UrlInputs:
     actions = []
+    operands: set[shell.Span] = set()
     complete = extraction.complete
     commands = [
         c
@@ -96,6 +105,8 @@ def _shell_inputs(text: str, extraction: UrlExtraction) -> UrlInputs:
     ]
     cli_reads: dict[int, HttpCli] = {}
     for url in extraction.candidates:
+        if url.depth:
+            continue
         if owner := _http_owner(commands, url.span):
             # A Base64 sighting is an operand only when the CLI parser proves a
             # literal URL-decoding substitution in this argument position.
@@ -106,8 +117,10 @@ def _shell_inputs(text: str, extraction: UrlExtraction) -> UrlInputs:
             complete &= cli.complete
             if actual := _download_target(text, cli, url):
                 actions.append(actual)
+                operands.add(actual.span)
         elif _visible_direct(url):
             actions.append(url)
+    actions.extend(_reader_sources(extraction, operands))
     return UrlInputs(tuple(actions), extraction, complete)
 
 
@@ -121,6 +134,8 @@ def url_inputs(text: str, budget: UrlBudget | None, channel: Channel | None) -> 
         for url in extraction.candidates
         if _visible_direct(url) and (channel != Channel.URL or url.url == target)
     )
+    if target is not None:
+        actions += _reader_sources(extraction, {url.span for url in actions})
     return UrlInputs(actions, extraction, extraction.complete)
 
 

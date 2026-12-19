@@ -52,6 +52,10 @@ class UrlCandidate:
     transforms: tuple[str, ...]
     depth: int  # Number of wrapper edges; an encoded standalone URL has depth zero.
 
+    def reader_source(self) -> bool:
+        """First source in a known reader's path, never a nested redirect."""
+        return self.depth == 1 and any(tag in {"jina", "ghproxy"} for tag in self.transforms)
+
 
 @dataclass(frozen=True, slots=True)
 class UrlExtraction:

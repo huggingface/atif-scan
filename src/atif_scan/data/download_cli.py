@@ -45,6 +45,15 @@ _CURL_VALUES = frozenset(
         "--connect-timeout",
         "--max-time",
         "--retry",
+        "--retry-delay",
+        "--retry-max-time",
+        "--max-redirs",
+        "--proto",
+        "--proto-redir",
+        "--proto-default",
+        "--tls-max",
+        "--continue-at",
+        "-C",
         "-m",
         "--resolve",
         "--connect-to",
@@ -92,6 +101,21 @@ _CURL_FLAGS = frozenset(
         "-6",
         "--ipv6",
         "--compressed",
+        "--retry-all-errors",
+        "--retry-connrefused",
+        "--http1.0",
+        "--http1.1",
+        "--http2",
+        "--http2-prior-knowledge",
+        "--http3",
+        "--http3-only",
+        "--tlsv1",
+        "--tlsv1.0",
+        "--tlsv1.1",
+        "--tlsv1.2",
+        "--tlsv1.3",
+        "-#",
+        "--progress-bar",
         "--no-progress-meter",
         "-O",
         "--remote-name",
@@ -125,6 +149,9 @@ _WGET_VALUES = frozenset(
         "--timeout",
         "--connect-timeout",
         "--read-timeout",
+        "--max-redirect",
+        "--waitretry",
+        "--secure-protocol",
     ]
 )
 _WGET_FLAGS = frozenset(
@@ -341,3 +368,32 @@ def download_cli(command: shell.Command) -> HttpCli:
         word, span = target
         return HttpCli((decoded_operand(command, word, span) or word,), target_spans=(span,))
     return HttpCli(complete=False)
+
+
+@dataclass(frozen=True)
+class DownloadRead:
+    """Only proven download operands; gaps are ranges with unresolved argument roles."""
+
+    targets: tuple[CliWord, ...] = field(default=(), repr=False)
+    gaps: tuple[shell.Span, ...] = ()
+
+
+_DOWNLOAD = re.compile(r"\b(?:curl|wget|git\s+clone)\b")
+
+
+def download_operands(text: str) -> DownloadRead:
+    script = shell.parse(text)
+    if not script.complete:
+        # An unfinished quote can hide the entire command from the shell reader.
+        return DownloadRead(gaps=((0, len(text)),) if _DOWNLOAD.search(text) else ())
+    targets: list[CliWord] = []
+    gaps: list[shell.Span] = []
+    for command in script.commands:
+        if command.name not in {"curl", "wget", "git"}:
+            continue
+        cli = download_cli(command)
+        if not cli.complete:
+            gaps.append(command.span)
+        elif not cli.display_only:
+            targets.extend(zip(cli.targets, cli.target_spans, strict=True))
+    return DownloadRead(tuple(targets), tuple(gaps))
