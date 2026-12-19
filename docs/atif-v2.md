@@ -40,8 +40,13 @@ record, you can still inspect the prefix.
 - The [v2 canonical overlay](https://github.com/harbor-framework/atif/blob/8fae085020bd737a3fc712cfbcae032cb8433c49/spec/v2.0/references/canonical-actions.md)
   describes the meaning of a call; it does not replace raw arguments. If a supported
   target (for example, a shell command) conflicts with the raw input, the scanner
-  reports `v2_action_input_unresolved`. Raw positives remain visible, but a conflict
-  cannot clear a negative. Derived fields such as a synthesized file diff need not
+  reports `v2_action_input_unresolved`. Checks that need that input retain raw
+  matches as incomplete and report unknown instead of a negative. Checks of
+  unrelated evidence, such as the recorded output, keep their coverage.
+  The SDK 2.0.0 normalizer emits an empty command for Terminus 2 `bash_command`
+  calls with `keystrokes`. When the raw keystrokes are present and there is no
+  competing command, that placeholder is not a conflict.
+  Derived fields such as a synthesized file diff need not
   match the raw call literally. A rewrite whose equivalence cannot be established
   (such as a path relative to an unknown working directory) stays unresolved.
 - Step numbers in the report, `atif-inspect` and review tools are one-based positions
