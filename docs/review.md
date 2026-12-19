@@ -393,7 +393,10 @@ provider, so only use a model you're allowed to send the traces to.
 ## Reading a trace (`atif-inspect`)
 
 `atif-inspect` pulls specific parts out of one trajectory, so neither you nor an agent
-has to parse ATIF by hand. Step numbers are ATIF `step_id`s, as in reports and prompts.
+has to parse ATIF by hand. V1 uses ATIF `step_id`s. [V2](atif-v2.md) uses one-based
+positions across the document, so different trajectories can both have a native step 1.
+Use those same positions for reports, prompts and the read-only MCP server. For v2,
+`--json` includes an envelope with format, coverage and diagnostic counts.
 
 ```bash
 atif-inspect TRIAL_DIR                        # outline: one line per step, no trace text

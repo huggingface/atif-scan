@@ -11,12 +11,18 @@ Each positional argument is one of:
 | Input | What gets scanned | Report label |
 |---|---|---|
 | a file | that file, whatever its name | `input-0001`, `input-0002`, … |
-| a directory | every file named `--pattern` (default `trajectory.json`) below it, recursively, sorted | path relative to the directory, e.g. `build-pov-ray__GFbsUXj` |
+| a directory | [v1 and v2 traces](atif-v2.md) or a `--pattern` override, recursively, sorted | path relative to the directory, e.g. `build-pov-ray__GFbsUXj` |
 | `hf://buckets/<ns>/<bucket>/<path>` | same file/directory rules, on the Hub | same |
 | `hf://datasets/<ns>/<repo>[@rev]/<path>` | same | same |
 | `https://huggingface.co/...` (`/tree/`, `/blob/`, `/resolve/`) | translated to the `hf://` form | same |
 
-`--pattern` matches file *names* (`'*.json'`, `'trajectory*.json'`). When the name is the
+Default discovery groups variants by folder and stem. It prefers `*.atif.jsonl`,
+then `*.atif-e.jsonl` (plain before gzip for each), then `trajectory.json`. This
+is a filename choice, not a comparison of the files. A corrupt selected input
+does not silently fall back to another variant.
+
+An explicit `--pattern` keeps **all** matching file *names* (`'*.json'`,
+`'trajectory*.json'`), even variants of the same recording. When the name is the
 literal pattern it's dropped from the label. Pass several arguments to mix sources. A
 missing path, a directory with no matching files, or any other URL is an error (exit 2),
 never an empty report. Hub access uses your saved `hf auth login` token or `HF_TOKEN`;
@@ -151,6 +157,10 @@ repository. Two older variables still win for their part: `ATIF_SCAN_SYNC_DIR`
 Synced Harbor Hub jobs also keep `hub-listing.json`: the Hub's per-trial facts (task,
 reward, error, cost, tokens; override settings but no other config) so a later scan of the
 folder itself reports the same rewards and DQ candidates. It is re-validated on every read.
+When scanning a saved per-trial Hub mirror, the default selector treats same-stem
+copies in `<trial>/` and `<trial>/agent/` as one recording for a listed trial. The
+usual format preference applies; the direct file wins a tie. Without that listing,
+the directories are independent. Filename-only `--inspect` counts both candidates.
 
 Exported runs without Harbor's per-trial files can carry a `trials.jsonl` ledger next to
 their trial folders (or their `trials/` folder): one `schema_version: 1` object per trial

@@ -17,10 +17,10 @@ from importlib import resources
 from typing import TYPE_CHECKING
 
 from ..data.jsonval import as_object, as_str
-from ..data.loader import load_bytes
 from ..evidence.cite import mask, trace_secrets
 from ..evidence.extract import _segment_content, _segment_status
 from ..output.brief_view import sections
+from ..reader import load_bytes
 from ..review.coverage import UNIVERSAL
 from .answers import answer_rows, question_labels
 from .findings import apply_titles, fields, findings, first_span

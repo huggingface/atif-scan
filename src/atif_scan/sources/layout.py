@@ -1,7 +1,7 @@
 """Cheap layout inspection: what's under an input, from file names and sizes only.
 
 No trace is read. "Would scan" counts filename-pattern candidates, before any
-receipt-based ALE canonicalization and missing-attempt retention. Harbor markers follow harbor 0.23:
+receipt-based selection or missing-attempt retention. Harbor markers follow harbor 0.23:
 
     job/   job.log config.json lock.json result.json <trial>/...
     trial/ trial.log config.json lock.json result.json [exception.txt]
@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 
 from ..data.jsonval import identifier
 from ..data.loader import MAX_BYTES
+from ..data.trace_paths import trace_variant
 from .inputs import Entry, Listing, label_for, selected
 
 if TYPE_CHECKING:
@@ -86,7 +87,7 @@ class _View:
     """Filename-pattern candidates and Harbor folders, without receipt recognition."""
 
     listing: Listing
-    pattern: str
+    pattern: str | None
     chosen: list[Entry] = field(init=False)
     tree: dict[str, set[str]] = field(init=False)
     trials: set[str] = field(init=False)
@@ -173,8 +174,10 @@ def _anomalies(
                 _name(e.path)
                 for e in view.listing.entries
                 if e.path not in chosen_paths
-                and "trajectory" in PurePosixPath(e.path).name
-                and e.path.endswith(".json")
+                and (
+                    trace_variant(PurePosixPath(e.path).name) is not None
+                    or ("trajectory" in PurePosixPath(e.path).name and e.path.endswith(".json"))
+                )
             ],
         ),
         (
@@ -228,7 +231,7 @@ def _harbor(view: _View) -> Doc | None:
     }
 
 
-def inspect_listing(listing: Listing, pattern: str, number: int) -> Doc:
+def inspect_listing(listing: Listing, pattern: str | None, number: int) -> Doc:
     view = _View(listing, pattern)
     entries = listing.entries
     roles, per_trial, by_role = _roles(view)
@@ -260,10 +263,10 @@ def _join(folder: str, name: str) -> str:
     return f"{folder}/{name}" if folder else name
 
 
-def document(listings: list[Listing], pattern: str) -> Doc:
+def document(listings: list[Listing], pattern: str | None) -> Doc:
     return {
         "schema_version": 1,
         "kind": "inspection",
-        "pattern": pattern,
+        "pattern": pattern if pattern is not None else "default_atif_names",
         "inputs": [inspect_listing(x, pattern, i) for i, x in enumerate(listings, 1)],
     }

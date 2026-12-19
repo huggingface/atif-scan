@@ -5,6 +5,7 @@ Layers, lowest first. A layer may import itself and the layers listed for it:
 - data      parsing and per-trial facts (stdlib only): the data package (model, loader,
             content, tools, pairing, usage, jsonval, shell, jslit, pylit, credentials, facts,
             accounting, paths, web_*)
+- reader    ATIF wire-format boundary (lazy SDK for v2)
 - sources   finding and fetching inputs: the sources package (inputs, sync, layout, harbor)
 - analysis  checks and their evaluation: checks, rules, policy, engine, access, detectors,
             packs
@@ -30,6 +31,7 @@ ANALYSIS = {"checks", "rules", "policy", "engine", "access"}
 
 LAYER_OF = {
     **dict.fromkeys(DATA, "data"),
+    "reader": "reader",
     **dict.fromkeys(SOURCES, "sources"),
     **dict.fromkeys((*ANALYSIS, "detectors", "packs"), "analysis"),
     "evidence": "evidence",
@@ -44,10 +46,11 @@ def layer(module: str) -> str | None:
 
 ALLOWED = {
     "data": {"data"},
-    "sources": {"data", "sources"},
+    "reader": {"data", "reader"},
+    "sources": {"data", "reader", "sources"},
     "analysis": {"data", "analysis"},
-    "evidence": {"data", "analysis", "evidence"},
-    "review": {"data", "analysis", "evidence", "review"},
+    "evidence": {"data", "reader", "analysis", "evidence"},
+    "review": {"data", "reader", "analysis", "evidence", "review"},
     "output": {"data", "sources", "analysis", "evidence", "review", "output"},
 }
 
@@ -150,3 +153,17 @@ def test_layers_only_import_downwards():
             elif other is None and target != "":
                 violations.append(f"{module} ({own}) -> {target} (above the layers)")
     assert not violations, violations
+
+
+def test_format_sdk_is_confined_to_reader():
+    for path in ROOT.rglob("*.py"):
+        if layer(_module(path)) == "reader":
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ""]
+            else:
+                continue
+            assert not any(name.split(".")[0] in {"atif", "pydantic"} for name in names), path

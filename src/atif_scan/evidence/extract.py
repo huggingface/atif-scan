@@ -24,15 +24,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from ..data.loader import TraceError, load_trace
+from ..data.loader import TraceError
 from ..data.model import Channel, Content, Observation, Step, Trace
+from ..data.trace_paths import resolve_trace
+from ..reader import load_trace
 from .cite import mask, trace_secrets
+from .inspection_metadata import call_receipts, safe_label, trajectory_number, v2_header, v2_summary
 from .navigation import LEGEND, TAGS, all_tags, ranges, tag_index
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence, Set
 
     from ..data.jsonval import Doc
+    from ..data.model import ToolCall
 
 PARTS = ("message", "reasoning", "calls", "results")
 SegmentPart = Literal["message", "reasoning", "call", "call_info", "result"]
@@ -46,10 +50,13 @@ def _pairing_provenance(observation: Observation) -> Doc:
         "source_call_index": observation.source_call_index,
         "pairing_method": observation.pairing_method,
         **({"pairing_reconstructed": True} if observation.pairing_reconstructed else {}),
+        **({"pairing_unresolved": True} if observation.pairing_unresolved else {}),
     }
 
 
 def _pairing_warning(result: Doc) -> str:
+    if result.get("pairing_unresolved"):
+        return " [WARNING: pairing unresolved]"
     if not result.get("pairing_reconstructed"):
         return ""
     method = result.get("pairing_method")
@@ -97,10 +104,12 @@ def _call_segment_content(step: Step, index: int, field: int) -> tuple[Content, 
     if field >= len(call.fields):
         raise ValueError("no such call field index")
     channel, content = call.fields[field]
+    if step.exact_results and channel == Channel.METADATA:
+        raise ValueError("no inspectable call field at that index")
     return content, {"channel": channel.value}
 
 
-def _segment_status(content: Content, part: SegmentPart) -> str:
+def _segment_status(content: Content, part: str) -> str:
     if content.media:
         return "media_partial" if content.text else "media"
     if not content.understood:
@@ -138,6 +147,8 @@ def read_segment(
         raise ValueError("no such step number")
     step = trace.steps[trace.step_numbers.index(step_number)]
     content, provenance = _segment_content(step, part, index, field)
+    if trace.v2 is not None and part == "call_info":
+        provenance.update(call_receipts(step, step.calls[index]))
     masked = mask(content.text, trace_secrets(trace) if known is None else known)
     if offset > len(masked):
         raise ValueError("offset exceeds masked field length")
@@ -162,15 +173,6 @@ def read_segment(
     }
 
 
-def resolve(path: Path) -> Path:
-    if path.is_dir():
-        for candidate in (path / "trajectory.json", path / "agent" / "trajectory.json"):
-            if candidate.is_file():
-                return candidate
-        raise SystemExit("atif-inspect: no trajectory.json in that folder")
-    return path
-
-
 def _cut(text: str, limit: int) -> str:
     if limit and len(text) > limit:
         return text[:limit] + f"… [{len(text) - limit} more chars; raise --max-chars]"
@@ -181,15 +183,18 @@ def outline(
     trace: Trace,
     span: tuple[int | None, int | None] = (None, None),
     nav: Sequence[Sequence[str]] | None = None,
+    known: frozenset[str] | None = None,
 ) -> list[str]:
     """One line per step (step numbers `span[0]`..`span[1]`, inclusive): number, source,
     tool names, text sizes, flags and navigation tags (`nav`, by step index; computed
     when not given). No trace text."""
     nav = all_tags(trace) if nav is None else nav
+    known = trace_secrets(trace) if known is None else known
     lines = []
+    numbers = trace.step_numbers
     for step in in_span(trace, span):
-        sid = trace.step_numbers[step.index]
-        tools = ",".join(c.name for c in step.calls)
+        sid = numbers[step.index]
+        tools = safe_label(",".join(c.name for c in step.calls), known, 60)
         flags = _flags(trace, step)
         marks = " ".join(f"#{t}" for t in nav[step.index])
         lines.append(
@@ -249,59 +254,117 @@ def step_record(
 ) -> Doc:
     step = trace.steps[index]
     out: Doc = {"step": trace.step_numbers[index], "source": step.source}
-    if "message" in parts and step.message.text:
-        out["message"] = _cut(mask(step.message.text, known), limit)
-    if "reasoning" in parts and step.reasoning.text:
-        out["reasoning"] = _cut(mask(step.reasoning.text, known), limit)
+    v2 = trace.v2 is not None
+    if v2:
+        out["trajectory"] = trajectory_number(trace, step)
+    out.update(_message_fields(step, parts, limit, known, v2=v2))
     if "calls" in parts and step.calls:
-        out["calls"] = [
-            {
-                "tool": call.name,
-                "category": call.tool,
-                "id": call.id,
-                "arguments": {
-                    f"{channel.value}{i}": _cut(mask(c.text, known), limit)
-                    for i, (channel, c) in enumerate(call.fields)
-                    if c.text
-                },
-            }
-            for call in step.calls
-        ]
+        out["calls"] = [_call_record(step, call, limit, known, v2=v2) for call in step.calls]
     if "results" in parts and step.observations:
         out["results"] = [
-            {
-                "call_id": o.source_call_id,
-                "text": _cut(mask(o.content.text, known), limit),
-                **({"media": True} if o.content.media else {}),
-                **_pairing_provenance(o),
-            }
-            for o in step.observations
+            _result_record(o, index, limit, known, v2=v2)
+            for index, o in enumerate(step.observations)
         ]
     return out
 
 
+def _message_fields(
+    step: Step, parts: Set[str], limit: int, known: frozenset[str], *, v2: bool
+) -> Doc:
+    fields: Doc = {}
+    for part, content in (("message", step.message), ("reasoning", step.reasoning)):
+        if part not in parts:
+            continue
+        if content.text:
+            fields[part] = _cut(mask(content.text, known), limit)
+        if v2 and (content.media or not content.understood):
+            fields[f"{part}_status"] = _segment_status(content, part)
+    return fields
+
+
+def _call_record(step: Step, call: ToolCall, limit: int, known: frozenset[str], *, v2: bool) -> Doc:
+    out: Doc = {
+        "tool": safe_label(call.name, known),
+        "category": call.tool,
+        "id": f"call:{call.index}" if v2 else safe_label(call.id, known),
+        "arguments": {
+            f"{channel.value}{i}": _cut(mask(c.text, known), limit)
+            for i, (channel, c) in enumerate(call.fields)
+            if c.text and (not v2 or channel != Channel.METADATA)
+        },
+    }
+    if v2:
+        out.update(call_receipts(step, call))
+        out["argument_gaps"] = [
+            {"index": i, "status": _segment_status(c, "call")}
+            for i, (channel, c) in enumerate(call.fields)
+            if channel != Channel.METADATA and (c.media or not c.understood)
+        ]
+    return out
+
+
+def _result_record(
+    observation: Observation, index: int, limit: int, known: frozenset[str], *, v2: bool
+) -> Doc:
+    content = observation.content
+    call_index = observation.source_call_index
+    call_id = f"call:{call_index}" if call_index is not None else None
+    return {
+        "call_id": call_id
+        if v2
+        else safe_label(observation.source_call_id, known)
+        if observation.source_call_id
+        else None,
+        "text": _cut(mask(content.text, known), limit),
+        **({"media": True} if content.media else {}),
+        **_pairing_provenance(observation),
+        **({"index": index, "status": _segment_status(content, "result")} if v2 else {}),
+    }
+
+
 def render(record: Doc) -> str:
-    lines = [f"===== step {record['step']} ({record['source']}) ====="]
+    suffix = f" · trajectory {record['trajectory']}" if record.get("trajectory") else ""
+    lines = [f"===== step {record['step']} ({record['source']}{suffix}) ====="]
     for key in ("message", "reasoning"):
-        if key in record:
-            lines += [f"--- {key}", record[key]]
+        status = record.get(f"{key}_status")
+        if key in record or status:
+            lines += [f"--- {key}" + (f" [{status}]" if status else ""), record.get(key, "")]
     for call in record.get("calls", []):
-        lines.append(f"--- call {call['tool']} [{call['category']}] id={call['id']}")
-        lines += [f"  {k}: {v}" for k, v in call["arguments"].items()]
-    for r in record.get("results", []):
-        lines.append(
-            f"--- result for {r['call_id']}"
-            + (" [media]" if r.get("media") else "")
-            + _pairing_warning(r)
-            + (
-                f" [source_call_index={r['source_call_index']}; "
-                f"pairing_method={r.get('pairing_method')}]"
-                if r.get("source_call_index") is not None
-                else ""
-            )
-        )
-        lines.append(r["text"])
+        lines += _render_call(call)
+    for result in record.get("results", []):
+        lines += _render_result(result)
     return "\n".join(lines)
+
+
+def _render_call(call: Doc) -> list[str]:
+    head = f"--- call {call['tool']} [{call['category']}] id={call['id']}"
+    if "receipt" in call:
+        parent = call.get("parent_call_index")
+        head += f" [{call['provenance']}; receipt={call['receipt']}]"
+        if parent is not None:
+            head += f" [parent=call:{parent}]"
+        if status := call.get("dispatch_status") or call.get("status"):
+            head += f" [status={status}]"
+        if call.get("dispatch_error") is True:
+            head += " [error]"
+    return [
+        head,
+        *(f"  {k}: {v}" for k, v in call["arguments"].items()),
+        *(f"  field {gap['index']}: [{gap['status']}]" for gap in call.get("argument_gaps", [])),
+    ]
+
+
+def _render_result(result: Doc) -> list[str]:
+    call_index = result.get("source_call_index")
+    method = result.get("pairing_method")
+    detail = f"; pairing_method={method}" if method else ""
+    pairing = f" [source_call_index={call_index}{detail}]" if call_index is not None else ""
+    status = result.get("status")
+    tag = f" [{status}]" if status else " [media]" if result.get("media") else ""
+    return [
+        f"--- result for {result['call_id']}" + tag + _pairing_warning(result) + pairing,
+        result["text"],
+    ]
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,7 +381,7 @@ class Query:
 MAX_COUNT = 1000
 
 
-def segments(step: Step) -> Iterator[tuple[str, SegmentLocator, Content]]:
+def segments(step: Step, *, opaque: bool = False) -> Iterator[tuple[str, SegmentLocator, Content]]:
     """Every searchable part of a step: (label, read_segment locator, content)."""
     yield "message", ("message", 0, 0), step.message
     yield "reasoning", ("reasoning", 0, 0), step.reasoning
@@ -327,7 +390,7 @@ def segments(step: Step) -> Iterator[tuple[str, SegmentLocator, Content]]:
             if ch != Channel.METADATA:
                 yield f"call {call.name} {ch.value}", ("call", i, f), content
     for i, o in enumerate(step.observations):
-        label = f"result {o.source_call_id}" + (
+        label = (f"result {i}" if opaque else f"result {o.source_call_id}") + (
             " [PAIRING-RECONSTRUCTED]" if o.pairing_reconstructed else ""
         )
         yield label, ("result", i, 0), o.content
@@ -346,19 +409,21 @@ def grep(
     the part's match count (`matches`, at least that many when `matches_capped`), the
     masked offset of its match and the `read_segment` locator of the part."""
     hits: list[Doc] = []
+    numbers = trace.step_numbers
     for step in in_span(trace, span):
-        sid = trace.step_numbers[step.index]
-        for label, (part, index, field), content in segments(step):
+        sid = numbers[step.index]
+        for label, (part, index, field), content in segments(step, opaque=trace.v2 is not None):
             if not content.text:
                 continue
             masked = mask(content.text, known)
             found = _matches(pattern, masked)
             for m in found[: max(1, windows)]:
-                a, b = max(0, m.start() - window), min(len(masked), m.end() + window)
+                a = max(0, m.start() - window)
+                b = min(len(masked), m.end() + window, m.start() + window * 2)
                 hits.append(
                     {
                         "step": sid,
-                        "part": label,
+                        "part": safe_label(label, known),
                         "segment": {"part": part, "index": index, "field": field},
                         "matches": len(found),
                         **({"matches_capped": True} if len(found) >= MAX_COUNT else {}),
@@ -428,7 +493,7 @@ def main(argv: list[str] | None = None) -> int:
     if parts - set(PARTS):
         parser.error(f"--part takes {', '.join(PARTS)}")
     try:
-        trace = load_trace(resolve(args.trace))
+        trace = load_trace(resolve_trace(args.trace))
     except (TraceError, OSError, ValueError):
         print("atif-inspect: unreadable trajectory", file=sys.stderr)
         return 2
@@ -437,10 +502,10 @@ def main(argv: list[str] | None = None) -> int:
         return _print_grep(trace, args, known)
     indices = select(trace, args)
     if not indices:
-        return _print_outline(trace, args)
+        return _print_outline(trace, args, known)
     records = [step_record(trace, i, parts, args.max_chars, known) for i in indices]
     if args.json:
-        print(json.dumps(records, indent=1))
+        _print_json(trace, "steps", records)
     else:
         print("\n\n".join(render(r) for r in records))
     return 0
@@ -449,11 +514,14 @@ def main(argv: list[str] | None = None) -> int:
 def _print_grep(trace: Trace, args: argparse.Namespace, known: frozenset[str]) -> int:
     hits = grep(trace, re.compile(args.grep, re.I), known)
     if args.json:
-        print(json.dumps(hits, indent=1))
+        _print_json(trace, "hits", hits, gaps=_search_gaps(trace))
     else:
+        _print_header(trace)
         for h in hits:
             count = f" ({_count(h)} matches)" if h["matches"] > 1 else ""
             print(f"{h['step']:>5} {h['part']}{count}: {h['text'].replace(chr(10), ' ⏎ ')}")
+        for kind, steps in _search_gaps(trace).items():
+            print(f"{kind} parts not fully searched: steps {ranges(steps)}")
     return 0 if hits else 1
 
 
@@ -462,16 +530,17 @@ def _count(hit: Doc) -> str:
     return f"{hit['matches']}{'+' if hit.get('matches_capped') else ''}"
 
 
-def _print_outline(trace: Trace, args: argparse.Namespace) -> int:
+def _print_outline(trace: Trace, args: argparse.Namespace, known: frozenset[str]) -> int:
     """The outline when no step was asked for; exit 1 if the asked-for steps don't exist."""
     if args.step or args.steps or args.around:
         print("atif-inspect: no such step(s)", file=sys.stderr)
         return 1
     nav = all_tags(trace)
-    lines = outline(trace, nav=nav)
+    lines = outline(trace, nav=nav, known=known)
     if args.json:
-        print(json.dumps(lines, indent=1))
+        _print_json(trace, "outline", lines)
     else:
+        _print_header(trace)
         print(
             f"{len(trace.steps)} steps · {trace.agent_steps} agent · "
             f"{trace.tool_calls} tool calls" + (" · compacted" if trace.compacted else "")
@@ -479,6 +548,20 @@ def _print_outline(trace: Trace, args: argparse.Namespace) -> int:
         print("\n".join(tag_summary(trace, nav)))
         print("\n".join(lines))
     return 0
+
+
+def _search_gaps(trace: Trace) -> dict[str, list[int]]:
+    return {kind: steps for kind, steps in unsearchable(trace, (None, None)).items() if steps}
+
+
+def _print_json(trace: Trace, key: str, value: object, **extras: object) -> None:
+    summary = v2_summary(trace)
+    print(json.dumps({**summary, key: value, **extras} if summary else value, indent=1))
+
+
+def _print_header(trace: Trace) -> None:
+    if header := v2_header(trace):
+        print(header)
 
 
 if __name__ == "__main__":

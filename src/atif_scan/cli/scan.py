@@ -124,6 +124,16 @@ def scanned_item(
         if ptc is not None
         else None,
     )
+    if trace is not None and trace.v2 is not None:
+        info = trace.v2
+        scanned["atif_v2"] = {
+            "document_type": info.kind,
+            "sessions": info.sessions,
+            "trajectories": info.trajectories,
+            "errors": list(info.errors),
+            "warnings": list(info.warnings),
+            "gaps": list(trace.projection_gaps),
+        }
     return scanned
 
 

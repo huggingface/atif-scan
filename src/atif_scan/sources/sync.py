@@ -15,7 +15,6 @@ import stat
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal, TypedDict
 
@@ -40,8 +39,10 @@ from .inputs import (
     SourceError,
     confined,
     list_input,
+    matches_trace,
     normalize,
     read_sync_state,
+    selected,
 )
 
 if TYPE_CHECKING:
@@ -170,18 +171,15 @@ def sync_stamp(path: Path) -> str | None:
     return f"{st.st_size}:{st.st_mtime_ns}"
 
 
-def _wanted(listing: Listing, dest: Path, single: str | None, pattern: str) -> list[Wanted]:
+def _wanted(listing: Listing, dest: Path, single: str | None, pattern: str | None) -> list[Wanted]:
     """The listed files a scan reads, with their confined local paths."""
     wanted = []
-    ale_paths = {a.trajectory for a in attempts(listing)} if pattern == DEFAULT_PATTERN else set()
+    trace_paths = {e.path for e in selected(listing, pattern)}
+    if pattern is None:
+        trace_paths.update(a.trajectory for a in attempts(listing))
     for entry in listing.entries:
         relative = single if single is not None else entry.path
-        name = PurePosixPath(relative).name
-        cap = (
-            MAX_BYTES
-            if not listing.directory or fnmatchcase(name, pattern) or entry.path in ale_paths
-            else sync_cap(relative)
-        )
+        cap = MAX_BYTES if entry.path in trace_paths else sync_cap(relative)
         if cap is None:
             continue
         path = confined(dest, relative)
@@ -193,7 +191,7 @@ def _wanted(listing: Listing, dest: Path, single: str | None, pattern: str) -> l
 
 
 def _remove_obsolete(
-    dest: Path, current: Mapping[str, object], previous: Mapping[str, object], pattern: str
+    dest: Path, current: Mapping[str, object], previous: Mapping[str, object], pattern: str | None
 ) -> None:
     """Remove only scan-owned file kinds (including legacy mirrors without an inventory)
     that the current inventory doesn't list. Other user files are left alone and
@@ -203,7 +201,9 @@ def _remove_obsolete(
             path = Path(folder) / name
             relative = path.relative_to(dest).as_posix()
             owned = (
-                relative in previous or sync_cap(relative) is not None or fnmatchcase(name, pattern)
+                relative in previous
+                or sync_cap(relative) is not None
+                or matches_trace(name, pattern)
             )
             if relative not in current and owned and name != SYNC_STATE:
                 private_sync_path(dest, path)
@@ -266,7 +266,7 @@ def _sync_one(
 def sync_remote(
     value: str,
     dest: Path,
-    pattern: str = DEFAULT_PATTERN,
+    pattern: str | None = DEFAULT_PATTERN,
     fs: RemoteFS | None = None,
     workers: int = 16,
     refresh: bool = False,

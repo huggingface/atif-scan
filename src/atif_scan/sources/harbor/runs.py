@@ -17,11 +17,12 @@ import hashlib
 import json
 import re
 from pathlib import Path, PurePath, PurePosixPath
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING
 
 from ...data.jsonval import Doc, as_object, number
 from ...data.submission import MAX_BYTES as PATCH_BYTES
 from ...data.submission import Submission, parse_patch
+from ...data.trace_paths import trace_variant
 from ..datacurve import INDEX_BYTES, RUN_SOURCE, TRIAL_INDEX, trial_index
 from .files import (
     ATTEMPT_COST_BYTES,
@@ -54,10 +55,6 @@ REWARD_BYTES = 4096
 RESULT_BYTES = 1024 * 1024  # Harbor result.json / config.json
 LISTING_BYTES = 16 * 1024 * 1024  # a saved Hub listing: ~500 bytes per trial
 EXCEPTION_MARKER = "exception.txt"
-# Relative paths inside a job folder that make a folder one of its trials.
-TRAJECTORY_PARTS = (("agent", "trajectory.json"), ("trajectory.json",))
-
-P = TypeVar("P", bound=PurePath)
 # A saved Hub listing or ledger: (run facts or None, {trial folder: trial facts}).
 SavedRun = tuple[Doc | None, dict[str, Doc]]
 
@@ -82,7 +79,7 @@ def parse_reward(data: bytes, name: str) -> float | None:
     return number(value)
 
 
-def _near(path: P, names: Iterable[str]) -> list[P]:
+def _near[P: PurePath](path: P, names: Iterable[str]) -> list[P]:
     """`<dir>/<name>` for the file's folder, then one level up (Harbor's trial folder:
     `<trial>/agent/trajectory.json` -> `<trial>/verifier/reward.*`). Path or PurePath."""
     parent = path.parent
@@ -254,6 +251,11 @@ def _job_candidates(present: Iterable[str]) -> list[str]:
     return sorted(configured & has_trial_child)
 
 
+def _is_trajectory(parts: tuple[str, ...]) -> bool:
+    """One direct filename or one inside the conventional agent folder."""
+    return (len(parts) == 1 or parts[:-1] == ("agent",)) and trace_variant(parts[-1]) is not None
+
+
 def _job_trials(present: Iterable[str], prefix: str) -> tuple[set[str], set[str]]:
     """(trial folders, those with a trajectory) directly inside the job folder `prefix`."""
     trials: set[str] = set()
@@ -264,7 +266,7 @@ def _job_trials(present: Iterable[str], prefix: str) -> tuple[set[str], set[str]
         parts = PurePosixPath(p[len(prefix) :]).parts
         if parts[1:] == ("result.json",):
             trials.add(parts[0])
-        elif parts[1:] in TRAJECTORY_PARTS:
+        elif _is_trajectory(parts[1:]):
             trials.add(parts[0])
             traced.add(parts[0])
     return trials, traced
@@ -322,15 +324,18 @@ def _standalone_untraced_trials(listing: Listing) -> list[str]:
     validated receipt. The trial config is not read or promoted to job configuration."""
     if not listing.directory or listing.reader is None:
         return []
+    traced = {
+        _trace_trial_folder(path)
+        for path in listing.paths
+        if trace_variant(path.rpartition("/")[2]) is not None
+    }
     out = []
     for path in sorted(listing.paths):
         result = PurePosixPath(path)
         folder = result.parent
         if result.name != "result.json" or not TRIAL_NAME.fullmatch(folder.name):
             continue
-        if (folder / "config.json").as_posix() not in listing.paths or any(
-            folder.joinpath(*parts).as_posix() in listing.paths for parts in TRAJECTORY_PARTS
-        ):
+        if (folder / "config.json").as_posix() not in listing.paths or folder.as_posix() in traced:
             continue
         if is_trial_receipt(listing.read(path, RESULT_BYTES + 1), folder.name):
             out.append(folder.as_posix())
@@ -369,7 +374,11 @@ def untraced_details(listing: Listing, folder: str) -> Callable[[], Doc]:
 
 def trial_folder(entry: Entry) -> str:
     """The trial folder of a trajectory: `<trial>/trajectory.json` or `<trial>/agent/...`."""
-    trial = PurePosixPath(entry.path).parent
+    return _trace_trial_folder(entry.path)
+
+
+def _trace_trial_folder(path: str) -> str:
+    trial = PurePosixPath(path).parent
     return str(trial.parent if trial.name == "agent" else trial)
 
 
@@ -416,6 +425,23 @@ def _saved_file(listing: Listing, path: str) -> tuple[Doc | None, dict[str, Doc]
     return (*saved_listing(data), True)
 
 
+def hub_trial_alternate_folders(saved: dict[str, SavedRun]) -> dict[str, str]:
+    """Locations used by `harbor hub trial download`, scoped to its saved trial rows.
+
+    In a per-trial mirror, `<trial>/agent` and `<trial>` can hold copies of the
+    same stem. Full job downloads (under `job/`) use the archive's agent layout.
+    """
+    aliases = {}
+    for folder, (run, trials) in saved.items():
+        if not run or run.get("source") != "harbor_hub":
+            continue
+        for name, facts in trials.items():
+            if "hub_trial_id" in facts:
+                trial = (PurePosixPath(folder) / name).as_posix()
+                aliases[f"{trial}/agent"] = trial
+    return aliases
+
+
 def _subfolders(listing: Listing, folder: str) -> set[str]:
     """Names of the folders directly inside `folder` ("." is the listing's root)."""
     prefix = "" if folder == "." else folder + "/"
@@ -431,14 +457,24 @@ def _trial_keys(entry: Entry) -> set[tuple[str, str]]:
     trial = PurePosixPath(entry.path).parent
     if trial.name == "agent":
         trial = trial.parent
-    return {(str(folder), trial.name) for folder in (trial.parent, trial.parent.parent)}
+    return {(str(folder), trial.name) for folder in _trial_scopes(trial)}
+
+
+def _trial_scopes(trial: PurePosixPath) -> tuple[PurePosixPath, ...]:
+    """Locations of saved run listings, including archives with a job-name wrapper."""
+    parent, grandparent = trial.parent, trial.parent.parent
+    if grandparent.name == "job":
+        return parent, grandparent, grandparent.parent
+    return parent, grandparent
 
 
 def _archived(folder: str, entries: Iterable[Entry]) -> bool:
     """Whether a job folder's trajectories are a full archive (`job/<trial>/agent/`)."""
     prefix = "" if folder == "." else folder + "/"
     return any(
-        e.path.startswith(prefix + "job/") and e.path.endswith("/agent/trajectory.json")
+        e.path.startswith(prefix + "job/")
+        and (path := PurePosixPath(e.path)).parent.name == "agent"
+        and trace_variant(path.name) is not None
         for e in entries
     )
 
@@ -485,7 +521,7 @@ def hub_trial(saved: dict[str, SavedRun], entry: Entry) -> Doc:
     trial = PurePosixPath(entry.path).parent
     if trial.name == "agent":
         trial = trial.parent
-    for folder in (trial.parent, trial.parent.parent):
+    for folder in _trial_scopes(trial):
         found = saved.get(str(folder))
         if found and trial.name in found[1]:
             return found[1][trial.name]

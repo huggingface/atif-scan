@@ -17,9 +17,9 @@ from . import jslit
 from .content import content
 from .harness_messages import delivery_observations
 from .jsonval import JsonObject, as_list, as_object, as_str, compact_json, count, is_object
-from .model import Observation, Step, ToolCall, Trace
+from .model import Content, Observation, Step, ToolCall, Trace
 from .pairing import drop_rejected_unknowns, reconstruct_observation_links
-from .ptc import apply_ledger
+from .ptc import apply_ledger, argument_digest
 from .tools import (
     RAW_INPUT_KEY,
     Declared,
@@ -289,6 +289,7 @@ def parse_calls(
                 status=call_status(as_object(details).get(call_id)),
                 raw_argument_chars=chars,
                 raw_argument_basis=basis,
+                dispatch_digest=argument_digest(args) if isinstance(args, str) else None,
             )
         )
         program.extend((call_id, name, inner_name, a) for inner_name, a in inner or ())
@@ -406,7 +407,14 @@ def _observation(value: object) -> Observation:
         source_call_id = None
     if source_call_id is not None and not isinstance(source_call_id, str):
         raise TraceError("invalid_observation_call_id")
-    return Observation(source_call_id, content(value.get("content")))
+    error = as_object(value.get("extra")).get("is_error")
+    payload = value.get("content")
+    return Observation(
+        source_call_id,
+        content(payload) if payload is not None else Content(understood=False),
+        content_recorded=payload is not None,
+        is_error=error if isinstance(error, bool) else None,
+    )
 
 
 _STRING_OR_REDACTED = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|\[REDACTED\]')
@@ -450,11 +458,18 @@ def load_bytes(data: bytes) -> Trace:
         raise TraceError("unreadable_trace") from None
 
 
-def load_trace(path: Path) -> Trace:
+def read_bytes(path: Path) -> bytes:
     try:
         if path.stat().st_size > MAX_BYTES:
             raise TraceError("trace_too_large")
-        data = path.read_bytes()
+        with path.open("rb") as f:
+            data = f.read(MAX_BYTES + 1)
     except OSError:
         raise TraceError("unreadable_trace") from None
-    return load_bytes(data)
+    if len(data) > MAX_BYTES:
+        raise TraceError("trace_too_large")
+    return data
+
+
+def load_trace(path: Path) -> Trace:
+    return load_bytes(read_bytes(path))

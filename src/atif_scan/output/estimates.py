@@ -285,13 +285,16 @@ def price_check(items: Sequence[Doc], price: Rates | None) -> Doc | None:
 
 def partial_usage(items: Sequence[Doc], pricing: Pricing | None = None) -> Doc:
     """Trials whose tokens come from step metrics with some LLM calls unmetered, or some
-    token kinds on only some steps: their tokens (and cost) are lower bounds. With a cost
-    (recorded, else at known rates), the unmetered calls are estimated at the trial's own
-    metered cost per call (rough)."""
+    token kinds on only some steps: their tokens are lower bounds. If no complete cost
+    is available, use a cost (recorded, else at known rates) to estimate the unmetered
+    calls at the trial's own metered cost per call (rough)."""
     pricing = pricing or Pricing()
     rows = [i for i in items if i.get("usage_basis") == "steps_partial"]
     estimate, priced = 0.0, 0
     for i in rows:
+        if i.get("trajectory_reported_cost_covers_calls") is True:
+            priced += 1
+            continue  # all recorded calls are already priced, even if tokens are missing
         missing = i.get("calls_without_usage") or 0
         metered = (i.get("llm_calls") or 0) - missing
         cost = pricing.trial_cost(i)

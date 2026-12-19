@@ -5,7 +5,7 @@
 - `layout`: `--inspect`, classify a listing without reading traces
 - `harbor`: Harbor run files, Hub listings and job downloads
 
-This layer imports only the data layer (parsing and facts), never checks or reports.
+This layer imports the data layer and the wire-format reader, never checks or reports.
 """
 
 from .inputs import (

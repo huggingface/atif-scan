@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 
 from ..data.ale import LIMIT, facts, recognized
 from ..data.jsonval import Doc, load_object
+from ..data.trace_paths import LEGACY_TRACE, trace_names
 
 if TYPE_CHECKING:
     from .inputs import Listing
@@ -23,21 +24,42 @@ class Attempt:
     trajectory: str
     metadata: Doc
 
-    def contains(self, path: str) -> bool:
-        return path.startswith(self.folder + "/") if self.folder else True
+    def is_trajectory(self, path: str) -> bool:
+        return path in (
+            *_native_names(self.folder, self.metadata["configured_agent"]),
+            *_export_names(self.folder),
+        )
+
+    def replaces(self, path: str) -> bool:
+        # Legacy trajectory.json files inside a receipt-backed run may be summaries
+        # or native logs, not exports. Don't suppress unrelated v2 filenames.
+        inside = not self.folder or path.startswith(self.folder + "/")
+        return self.is_trajectory(path) or (inside and path.rpartition("/")[2] == LEGACY_TRACE)
 
 
 def _path(folder: str, name: str) -> str:
     return f"{folder}/{name}" if folder else name
 
 
-def _trajectory(listing: Listing, folder: str, harness: object) -> tuple[str, str]:
-    native = _path(folder, "origin_log/fast_agent/trajectory.json")
-    exported = _path(folder, "atif.json")
-    if harness == "fast_agent" and native in listing.paths:
-        return native, "native_atif"
+def _native_names(folder: str, harness: object) -> tuple[str, ...]:
+    if harness != "fast_agent":
+        return ()
+    return tuple(_path(folder, "origin_log/fast_agent/" + name) for name in trace_names())
+
+
+def _export_names(folder: str) -> tuple[str, ...]:
     # Never substitute a root trajectory.json summary for an absent/failed export.
-    return exported, "atif_export"
+    explicit = trace_names("atif")
+    conventional_v2 = tuple(name for name in trace_names() if name != LEGACY_TRACE)
+    return tuple(_path(folder, name) for name in (*explicit[:-1], *conventional_v2, explicit[-1]))
+
+
+def _trajectory(listing: Listing, folder: str, harness: object) -> tuple[str, str]:
+    for native in _native_names(folder, harness):
+        if native in listing.paths:
+            return native, "native_atif"
+    exports = _export_names(folder)
+    return next((path for path in exports if path in listing.paths), exports[-1]), "atif_export"
 
 
 def _native_transcript(listing: Listing, folder: str, harness: object) -> bool:

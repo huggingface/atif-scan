@@ -139,12 +139,33 @@ def footer(doc: Doc) -> str:
     )
 
 
+def v2_line(item: Doc) -> str:
+    """Fixed diagnostic codes only, not the SDK's trace-bearing messages."""
+    info = item.get("atif_v2")
+    if not info:
+        return ""
+    parts = [f"ATIF v2 {info['document_type']}"]
+    for key, label in (
+        ("errors", "SDK errors"),
+        ("warnings", "SDK warnings"),
+        ("gaps", "evidence gaps"),
+    ):
+        if codes := info[key]:
+            parts.append(f"{label}: {', '.join(codes)}")
+    return " · ".join(parts)
+
+
 def _heading(item: Doc) -> list[str]:
     """The item's headline, its shape and how its agent loop ended, when unusual."""
     lines = [f"== {item['input_id']}: {headline(item)}"]
     lines += [
         f"   {line}"
-        for line in (counts(item), ptc_line(item.get("ptc_usage")), ending_note(item))
+        for line in (
+            counts(item),
+            v2_line(item),
+            ptc_line(item.get("ptc_usage")),
+            ending_note(item),
+        )
         if line
     ]
     return lines

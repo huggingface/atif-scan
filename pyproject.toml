@@ -4,14 +4,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "atif-scan"
-version = "0.8.24"
+version = "0.9.0"
 description = "Composable, evidence-scoped behavioral checks over ATIF trajectories"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
-# Used only by the CLI edges (hf:// inputs, rich text) and imported lazily: the model,
-# loader, detectors, rules and engine import nothing outside the standard library.
-dependencies = ["huggingface_hub>=2.0.0", "rich>=15.0.0"]
+# Imported lazily at the edges (ATIF v2, hf:// inputs and rich text).
+# The data model, detectors, rules and engine remain standard-library only.
+dependencies = ["atif[pydantic]==2.0.0", "huggingface_hub>=2.0.0", "rich>=15.0.0"]
 
 [project.optional-dependencies]
 # The read-only trace server behind `atif-scan hunt --inspect-tool` (else fetched with uv).
@@ -25,11 +25,11 @@ atif-scan = "atif_scan.cli:main"
 atif-inspect = "atif_scan.evidence.extract:main"
 
 [dependency-groups]
-dev = ["pytest==9.1.1", "ruff==0.16.9", "ty==0.0.84", "typing_extensions==4.16.0"]
+dev = ["pytest==9.1.1", "ruff==0.16.9", "ty==0.0.84", "mcp>=1.2,<2"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py311"
+target-version = "py312"
 extend-exclude = [".fast-agent", "reports"]
 
 [tool.ruff.lint]
@@ -82,7 +82,7 @@ max-statements = 40
 line-ending = "lf"
 
 [tool.ty.environment]
-python-version = "3.11"
+python-version = "3.12"
 # tests import shared fixtures from sibling test modules, tools from sibling tools
 # (pytest rootdir and script-directory imports).
 root = ["./src", "./tests", "./tools", "./tools/research"]

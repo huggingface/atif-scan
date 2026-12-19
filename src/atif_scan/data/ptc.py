@@ -6,6 +6,7 @@ dispatch inference. Even a complete ledger says nothing about direct Python I/O.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
@@ -98,6 +99,12 @@ def recorded_dispatches(
     return found
 
 
+def argument_digest(args: object) -> bytes | None:
+    """Private identity only, never a report field. Distinguish JSON bools and numbers."""
+    text = compact_json(args) if args is not None else None
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest() if text else None
+
+
 def _call(dispatch: Dispatch, parent: ToolCall) -> ToolCall:
     args, name = dispatch.arguments, dispatch.tool
     tool = program_tool(name, args)
@@ -114,6 +121,7 @@ def _call(dispatch: Dispatch, parent: ToolCall) -> ToolCall:
         provenance="runtime_recorded",
         ptc_status=dispatch.status,
         ptc_is_error=dispatch.is_error,
+        dispatch_digest=argument_digest(args),
     )
 
 

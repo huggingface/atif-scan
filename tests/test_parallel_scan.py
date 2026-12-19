@@ -10,6 +10,7 @@ import pytest
 from test_brief_cache import SECRET, write_run
 from test_sync import ROOT, job_files
 from test_sync_integrity import FailingFS
+from test_v2_reader import EVENTS, _replayed
 
 from atif_scan.cli import main
 
@@ -58,6 +59,22 @@ def test_parallel_matches_serial_with_rules_pack_and_cache(tmp_path, capsys, mon
     monkeypatch.setattr(scan, "ProcessPoolExecutor", _no_pool)
     assert _report(capsys, cached, 2) == serial
     assert _report(capsys, cached, 1) == serial
+
+
+def test_parallel_workers_read_v2_journal_and_consolidated_file(tmp_path, capsys, monkeypatch):
+    batch = tmp_path / "trajectory.atif.jsonl"
+    batch.write_bytes(_replayed())
+    args = [str(EVENTS), str(batch), "--no-cache"]
+    serial = _report(capsys, args, 1)
+    assert serial[0] == 0
+    inputs = json.loads(serial[1])["inputs"]
+    assert [item["atif_v2"]["document_type"] for item in inputs] == ["events", "trajectories"]
+
+    def no_parent_load(path):
+        raise AssertionError("an explicit v2 path bypassed the worker pool")
+
+    monkeypatch.setattr("atif_scan.sources.inputs.load_trace", no_parent_load)
+    assert _report(capsys, args, 2) == serial
 
 
 def test_auto_scan_with_malformed_input_keeps_order_and_status(tmp_path, capsys, monkeypatch):

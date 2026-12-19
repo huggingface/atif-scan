@@ -3,6 +3,15 @@
 Canonical trajectory and run token counts are never rewritten to repair a comparison.
 Usage comparisons are not provider-billing verification.
 
+## ATIF v2
+
+For [v2](atif-v2.md), a covering session or single-trajectory rollup is not added
+to the step totals. Replay derives usage from native steps and internal model calls;
+a derived rollup is not an independent check of its own inputs. Copied ancestry is
+not additional work. Incomplete metering stays partial. Internal action usage is
+not compared with the length of the agent’s authored text. A producer’s estimated
+cost (`trajectory_estimated_cost_usd`) is not a reported bill.
+
 ## OpenHands / ALE export boundaries
 
 Treat the ATIF export and the native OpenHands recording as different evidence scopes.
