@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 from . import jsonval
 from .code_search import MAX_TEXT, CodeSearchRequest
+from .url_candidates import direct_url
 
 
 @dataclass(frozen=True)
@@ -263,12 +264,20 @@ BENCHMARK_REPO = re.compile(
 
 
 def _repository(value: str) -> str:
-    if value.startswith("github.com/"):
-        return value.removeprefix("github.com/")
-    if value.startswith("https://github.com/"):
-        parts = urlsplit(value)
-        if parts.hostname == "github.com" and not parts.query and not parts.fragment:
-            return parts.path.lstrip("/").removesuffix(".git").rstrip("/")
+    candidate = "https://" + value if value.lower().startswith("github.com/") else value
+    target = direct_url(candidate)
+    if target is None:
+        return value
+    parts = urlsplit(target)
+    if (
+        parts.scheme == "https"
+        and parts.hostname == "github.com"
+        and parts.username is None
+        and parts.port in {None, 443}
+        and not parts.query
+        and not parts.fragment
+    ):
+        return parts.path.removeprefix("/").removesuffix("/").removesuffix(".git")
     return value
 
 

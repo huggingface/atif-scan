@@ -41,6 +41,7 @@ from typing import TYPE_CHECKING
 from ..checks import CheckSpec, Context, Detection, Detector, Severity, Unread
 from ..data import credentials, shell
 from ..data.model import Channel, Locator
+from ..data.url_candidates import direct_url
 from .side_channel import (
     MODEL_API_HOSTS,
     MODEL_CALL_CHANNELS,
@@ -261,8 +262,10 @@ def _tool_header_field(call: ToolCall) -> int | None:
     if not _tool_headers_sent(call):
         return None
     for index, (channel, content) in enumerate(call.fields):
-        url = content.text
-        if channel == Channel.URL and PROVIDER_DESTINATION.match(url) and not model_url(url):
+        if channel != Channel.URL:
+            continue
+        url = direct_url(content.text)
+        if url and PROVIDER_DESTINATION.match(url) and not model_url(url):
             return index
     return None
 

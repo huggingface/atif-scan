@@ -11,7 +11,6 @@ import json
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit
 
 from ..checks import CheckSpec, Context, Detection, Detector, Severity, Unread
 from ..data import credentials
@@ -20,6 +19,7 @@ if TYPE_CHECKING:
     from ..data.model import Trace
 from ..data.outbound_requests import Carrier, OutboundRequest, Role, outbound_requests
 from ..data.outbound_types import Destination
+from ..data.url_syntax import parse_http
 from ..data.webhooks import webhook_capability
 from .side_channel import MODEL_API_HOSTS
 
@@ -97,7 +97,8 @@ def _provider_auth(fact: OutboundRequest, carrier: Carrier) -> bool:
     return (
         carrier.role in {Role.HEADER, Role.QUERY}
         and carrier.name.lower() in _AUTH_NAMES
-        and _PROVIDER.fullmatch(urlsplit(fact.target).hostname or "") is not None
+        and (target := parse_http(fact.target)) is not None
+        and _PROVIDER.fullmatch(target.host) is not None
     )
 
 

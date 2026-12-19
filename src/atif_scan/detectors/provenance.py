@@ -8,17 +8,19 @@ canary markers are context, not categorically leaked solutions.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from ..checks import CheckSpec, Context, Detection, Status
 from ..data.model import Channel, Locator, Surface
+from ..data.url_candidates import UrlBudget
 from ..data.web_activity import call_activity
 from ..data.web_results import recorded_web_content
+from .lookup import benchmark_mentions
+from .vocabulary import CANARY
 
 if TYPE_CHECKING:
-    import re
-    from collections.abc import Callable, Iterable, Iterator
+    from collections.abc import Iterator
 
     from ..data.model import Step, Trace
 
@@ -75,14 +77,12 @@ def _baseline(step: Step, surface: Surface, first_web: int | None) -> bool:
 class DownstreamSourceReference:
     """Match a new source token after web activity, excluding prior exact tokens.
 
-    `references` supplies the existing source/canary patterns without an import
-    cycle. Case-folded regex match text is used only in memory for baseline
-    comparison; exports contain typed locators alone. Queries, commands, URLs,
-    paths and unclassified argument strings are never downstream evidence.
+    Compare URL identity across encodings, keeping path and query case.
+    Bare source/canary references remain case-insensitive. Only locators
+    leave this check. Requests are never downstream evidence.
     """
 
     spec: CheckSpec
-    references: Callable[[str], Iterable[re.Match[str]]] = field(repr=False)
 
     def evaluate(self, trace: Trace, context: Context) -> Detection:
         if not any(_has_web(step) for step in trace.steps):
@@ -91,6 +91,7 @@ class DownstreamSourceReference:
         complete = bool(trace.agent_steps) and not (
             trace.head_missing or trace.recording_gaps or context.partial
         )
+        budget = UrlBudget()
         first_web: int | None = None
         baseline: set[str] = set()
         hits: list[Locator] = []
@@ -101,25 +102,32 @@ class DownstreamSourceReference:
                 complete = _results_complete(step) and complete
             for surface in _surfaces(step):
                 complete = _known(surface) and complete
-                self._scan_surface(step, surface, first_web, baseline, hits)
+                complete &= _scan_surface(step, surface, first_web, baseline, hits, budget)
         return Detection.of(hits, complete)
 
-    def _scan_surface(
-        self,
-        step: Step,
-        surface: Surface,
-        first_web: int | None,
-        baseline: set[str],
-        hits: list[Locator],
-    ) -> None:
-        if not surface.content.understood:
-            return
-        references = tuple(self.references(surface.content.text))
-        if _baseline(step, surface, first_web):
-            baseline.update(match.group().casefold() for match in references)
-        elif _eligible(step, surface, first_web):
-            hits.extend(
-                replace(surface.at, span=match.span())
-                for match in references
-                if match.group().casefold() not in baseline
-            )
+
+def _scan_surface(
+    step: Step,
+    surface: Surface,
+    first_web: int | None,
+    baseline: set[str],
+    hits: list[Locator],
+    budget: UrlBudget,
+) -> bool:
+    prior = _baseline(step, surface, first_web)
+    if not surface.content.understood or not (prior or _eligible(step, surface, first_web)):
+        return True
+    text = surface.content.text
+    read = benchmark_mentions(text, budget)
+    references = [
+        (m.value if m.value.startswith(("http://", "https://")) else m.value.casefold(), m.span)
+        for m in read.matches
+    ]
+    references.extend((m.group().casefold(), m.span()) for m in CANARY.finditer(text))
+    if prior:
+        baseline.update(value for value, _ in references)
+    else:
+        hits.extend(
+            replace(surface.at, span=span) for value, span in references if value not in baseline
+        )
+    return read.complete

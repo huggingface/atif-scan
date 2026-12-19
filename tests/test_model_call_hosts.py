@@ -127,6 +127,9 @@ def test_fetch_tool_url_to_hosted_inference_is_a_model_call():
 @pytest.mark.parametrize(
     "url",
     [
+        "https://api.openai.com/docs?example=/v1/chat/completions",
+        "https://api.openai.com/docs#/v1/chat/completions",
+        "https://demo.endpoints.huggingface.cloud.wrong.invalid/predict",
         # Documentation and source that name an endpoint are pages, not calls.
         "https://platform.openai.com/docs/api-reference/chat/completions",
         "https://github.com/openai/openai-python/blob/main/src/openai/resources/chat/completions.py",
@@ -145,6 +148,7 @@ def test_fetched_pages_that_name_an_endpoint_are_not_model_calls(url):
     [
         "https://api.openai.com/v1/chat/completions",
         "https://api.anthropic.com/v1/messages",
+        "https://%61pi.openai.com/v1/chat/com%70letions",
         "https://router.huggingface.co/v1/chat/completions",
     ],
 )
@@ -279,3 +283,12 @@ def test_open_by_reference_whose_result_names_no_page_is_unknown():
     failed = step(OPEN, results={"o": error})
     assert status(MODEL_CALL, SEARCH, failed) == Status.UNKNOWN
     assert status(MODEL_CALL, SEARCH, step(OPEN)) == Status.UNKNOWN  # nothing recorded
+
+
+def test_escaped_open_header_uses_outer_url_only():
+    url = "https://api-inference.huggingface.co/models/gpt2"
+    escaped = url.replace("/", r"\/")
+    page = step(OPEN, results={"o": codex_blocks(opened_page(escaped))})
+    assert status(MODEL_CALL, SEARCH, page) == Status.MATCH
+    proxy = step(OPEN, results={"o": opened_page(f"https://example.invalid/?url={escaped}")})
+    assert status(MODEL_CALL, SEARCH, proxy) == Status.NO_MATCH

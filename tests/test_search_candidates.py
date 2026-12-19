@@ -245,3 +245,10 @@ def test_replaced_python_stdin_heredoc_is_not_a_confirmed_candidate():
     )
     read = command_requests(command)
     assert not read.complete and not read.requests
+
+
+def test_query_value_cannot_supply_the_search_endpoint():
+    request = "https://catalogue.example/?q=https://github.com/search?q=demo"
+    candidate = by_id(assess(f"curl '{request}'"))[CANDIDATE]
+    assert candidate.status == Status.MATCH
+    assert dict(candidate.measure)["known_endpoint_candidates"] == 0

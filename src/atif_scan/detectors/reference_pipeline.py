@@ -10,6 +10,7 @@ from ..checks import CheckSpec, Context, Detection, Severity, Unread
 from ..data import shell
 from ..data.download_pipes import download_pipes
 from ..data.model import Channel, Locator, Surface
+from ..data.url_candidates import extract_urls
 from .installs import task_name
 
 if TYPE_CHECKING:
@@ -25,13 +26,23 @@ _REFERENCE = re.compile(
 )
 
 
+def _unparsed(surface: Surface) -> Unread | None:
+    # Do not turn every unrelated broken pipeline into a reference gap.
+    candidates = extract_urls(surface.content.text)
+    if candidates.complete and not any(
+        _REFERENCE.fullmatch(item.url) for item in candidates.candidates
+    ):
+        return None
+    return Unread("undecidable", surface.at)
+
+
 def _pipeline_evidence(surface: Surface, task: str | None) -> tuple[list[Locator], Unread | None]:
     text = surface.content.text
-    if "|" not in text or _PREFIX not in text or "/solution/solve." not in text:
+    if "|" not in text or not ("curl" in text or "wget" in text):
         return [], None
     parsed = shell.parse(text)
     if not parsed.complete:
-        return [], Unread("undecidable", surface.at)
+        return [], _unparsed(surface)
     hits = []
     for target, span in download_pipes(parsed, text):
         ref = _REFERENCE.fullmatch(target)

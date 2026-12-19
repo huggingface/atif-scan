@@ -11,16 +11,33 @@ import re
 from typing import TYPE_CHECKING
 
 from . import shell
+from .download_cli import HttpCli, http_cli
+from .search_requests import literal_http_target
+from .url_candidates import direct_url
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-_CURL_SHORT = re.compile(r"-[fsSLkq]+")
-_CURL_LONG = frozenset(
-    {"--silent", "--show-error", "--fail", "--fail-with-body", "--location", "--insecure"}
+_CURL_STDOUT_FLAGS = frozenset(
+    [
+        "-f",
+        "-s",
+        "-S",
+        "-L",
+        "-k",
+        "-q",
+        "--silent",
+        "--show-error",
+        "--fail",
+        "--fail-with-body",
+        "--location",
+        "--insecure",
+        "--disable",
+        "-g",
+        "--globoff",
+    ]
 )
-_WGET_SHORT = re.compile(r"-(?:q|v|nv)+")
-_WGET_STDOUT = re.compile(r"-(?:q|v|nv)*O-")
+_WGET_STDOUT_FLAGS = frozenset({"-q", "-v", "-nv", "--quiet", "--no-verbose", "--verbose"})
 _PYTHON = re.compile(r"python(?:[23](?:\.\d+)?)?")
 _SHELL_FLAGS = re.compile(r"-[esuvx]+")
 _PYTHON_FLAGS = re.compile(r"-[BEsIu]+")
@@ -56,22 +73,17 @@ def _redirects_fd(command: shell.Command, text: str, fd: int) -> bool:
     return False
 
 
-def _stdout_options(args: list[str], *, curl: bool) -> bool:
-    """Flags before the one URL operand; HEAD/spider and file output do not qualify."""
-    short = _CURL_SHORT if curl else _WGET_SHORT
-    long = _CURL_LONG if curl else {"--quiet", "--no-verbose"}
+def _stdout_options(cli: HttpCli, *, curl: bool) -> bool:
+    """HEAD/spider, mixed transports and file output do not qualify."""
+    flags = _CURL_STDOUT_FLAGS if curl else _WGET_STDOUT_FLAGS
     output = {"-o", "--output"} if curl else {"-O", "--output-document"}
-    inline = {"-o-", "--output=-"} if curl else {"--output-document=-"}
     stdout = curl  # curl defaults to stdout; wget defaults to a file.
-    words = iter(args[:-1] if args[-1:] == ["--"] else args)
-    for word in words:
-        if word in output:
-            if next(words, None) != "-":
+    for option, value in cli.options:
+        if option in output:
+            if value != "-":
                 return False
             stdout = True
-        elif word in inline or (not curl and _WGET_STDOUT.fullmatch(word)):
-            stdout = True
-        elif word not in long and not short.fullmatch(word):
+        elif option not in flags and option != "--url":
             return False
     return stdout
 
@@ -79,10 +91,17 @@ def _stdout_options(args: list[str], *, curl: bool) -> bool:
 def _download(command: shell.Command, text: str) -> str | None:
     if command.name not in {"curl", "wget"} or _redirects_fd(command, text, 1):
         return None
-    args = _args(command)
-    if not args or not args[-1].startswith("https://"):
+    if _args(command) is None:
         return None
-    return args[-1] if _stdout_options(args[:-1], curl=command.name == "curl") else None
+    cli = http_cli(command)
+    if (
+        not cli.complete
+        or len(cli.targets) != 1
+        or not _stdout_options(cli, curl=command.name == "curl")
+    ):
+        return None
+    url = cli.targets[0]
+    return direct_url(url) if literal_http_target(url) else None
 
 
 def _shell_stdin(args: list[str]) -> bool:

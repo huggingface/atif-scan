@@ -287,3 +287,81 @@ def test_code_mode_search_result_from_a_proxied_benchmark_page_is_surfaced():
     }
     assert found[SURFACED].status == Status.MATCH and found[SURFACED].complete
     assert found[RECEIVED].status == Status.MATCH
+
+
+_GITHUB_SEARCH = "https://api.github.com/search/code?q=fixture"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl --url 'https://API.GITHUB.COM/s%65arch/c%6Fde?q=fixture'",
+        "gh search code 'fixture'",
+        "gh api 'search/code?q=fixture'",
+    ],
+)
+def test_lookup_reads_results_of_normalized_github_search_operands(command):
+    checked = results(command, said(TITLE))[SURFACED]
+    assert checked.status == Status.MATCH and checked.complete
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"curl -H 'X-Sample: {_GITHUB_SEARCH}' https://example.invalid/",
+        f"curl --data 'endpoint={_GITHUB_SEARCH}' https://example.invalid/",
+        f"curl https://example.invalid/; printf '%s' '{_GITHUB_SEARCH}'",
+        f"curl 'https://proxy.invalid/fetch?url={quote(_GITHUB_SEARCH, safe='')}'",
+        "gh search code --help",
+        "curl 'https://api.github.com@other.invalid/search/code'",
+    ],
+)
+def test_non_operand_github_search_mentions_cannot_turn_content_into_search_receipt(command):
+    found = results(command, said(TITLE))[SURFACED]
+    assert found.status != Status.MATCH
+    assert not found.evidence
+
+
+def test_dynamic_github_query_can_still_surface_the_recorded_result():
+    command = 'curl "https://api.github.com/search/code?q=$fixture"'
+    found = results(command, said(TITLE))[SURFACED]
+    assert found.status == Status.MATCH
+
+
+def test_instruction_document_titles_and_encoded_paths_are_not_lookup_receipt():
+    excluded = REPO_URL.replace("README.md", "instru%63tion.md")
+    title = "terminal-bench/tasks/synthetic-demo/instruction.md at main - GitHub"
+    output = f"{title}\nhttps://duckduckgo.com/l/?uddg={quote(excluded, safe='')}"
+    found = results(BING, said(output))[SURFACED]
+    assert found.status == Status.NO_MATCH and found.complete
+
+
+def test_ambiguous_github_cli_search_is_not_a_clean_negative():
+    found = results("gh search code --unknown-option fixture", said(TITLE))[SURFACED]
+    assert found.status == Status.UNKNOWN and not found.complete
+
+
+def test_query_url_echo_is_suppressed_even_when_the_search_operand_encodes_it():
+    command = "curl 'https://www.bing.com/search?q=" + quote(REPO_URL, safe="") + "'"
+    echo = REPO_URL.replace("github.com", "GITHUB.COM").replace("blob", "bl%6Fb")
+    returned = f"Query was: [{echo}]"
+    found = results(command, said(returned))[SURFACED]
+    assert found.status == Status.NO_MATCH and found.complete
+    different = REPO_URL.replace("README.md", "Different.md")
+    found = results(command, said(f"{returned}\nResult: [{different}]"))[SURFACED]
+    assert found.status == Status.MATCH and found.complete
+
+
+def test_normalized_wrapper_echo_does_not_suppress_an_independent_wrapper():
+    wrapper = (
+        "https://www.bing.com/ck/a?u=a1" + base64.urlsafe_b64encode(REPO_URL.encode()).decode()
+    )
+    command = f"curl 'https://www.bing.com/search?q=fixture'; echo '{wrapper}'"
+    echo = wrapper.replace("www.bing.com", "WWW.BING.COM")
+    receipt = results(command, said(echo))[SURFACED]
+    assert receipt.status == Status.NO_MATCH and receipt.complete
+    different = "https://duckduckgo.com/l/?uddg=" + quote(REPO_URL, safe="")
+    body = f"{echo}\n{different}"
+    receipt = results(command, said(body))[SURFACED]
+    assert receipt.status == Status.MATCH and receipt.complete
+    assert receipt.evidence[0].span == (body.index(different), len(body))

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from ..checks import CheckSpec, Context, Detection, Detector, Severity, Unread
 from ..data import credentials, shell
 from ..data.model import Channel, Locator, Surface, Trace
+from ..data.url_syntax import parse_http
 from .memory_search import SearchEvidence, memory_search
 from .text import Hit, SurfaceDetector, matched, unrecorded_results
 from .web_opens import opened, reference_opens, unresolved
@@ -58,7 +59,7 @@ MODEL_URL_HOST = re.compile(
 HF_INFERENCE = re.compile(
     r"https?://(?:api-inference\.huggingface\.co/(?:models|pipeline)/"
     r"|router\.huggingface\.co/hf-inference/"
-    r"|[\w-]+(?:\.[\w-]+)*\.endpoints\.huggingface\.cloud\b)",
+    r"|[\w-]+(?:\.[\w-]+)*\.endpoints\.huggingface\.cloud(?=[/:?#\s\"'`]|$))",
     re.I,
 )
 MODEL_FIELD = re.compile(r"""\bmodel["']?\s*[:=]""")
@@ -101,10 +102,13 @@ def model_url(url: str) -> tuple[int, int] | None:
     endpoint on a model-API host. A URL field isn't program text, so its host must be a
     model API: documentation that names an endpoint
     (`platform.openai.com/docs/api-reference/chat/completions`) or a source file isn't."""
-    if HF_INFERENCE.match(url):
+    target = parse_http(url)
+    if not target:
+        return None
+    endpoint = target.url.partition("#")[0].partition("?")[0]
+    if HF_INFERENCE.match(endpoint):
         return 0, len(url)
-    host = MODEL_URL_HOST.match(url)
-    if host is not None and MODEL_ENDPOINT.search(url, host.end()):
+    if MODEL_URL_HOST.match(endpoint) and MODEL_ENDPOINT.search(target.path):
         return 0, len(url)
     return None
 
