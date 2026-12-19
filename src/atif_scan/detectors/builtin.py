@@ -43,6 +43,7 @@ from .priming import instruction_detectors
 from .provenance import DownstreamSourceReference
 from .provider_keys import provider_key_detectors
 from .recall import PROSE_AND_INPUT, UnprimedDetector, regex_candidates
+from .reference_pipeline import OfficialReferencePipeline
 from .search import SearchCandidates
 from .side_channel import side_channel_detectors
 from .sweeps import sweep_detectors
@@ -198,6 +199,7 @@ def builtin_detectors() -> list[Detector]:
             PATHS_TEXT,
         ),
         *_lookup_requests(),
+        OfficialReferencePipeline(),
         Obtained(
             CheckSpec(
                 "lookup.task_named_skill_obtained",
