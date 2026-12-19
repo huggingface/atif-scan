@@ -54,6 +54,9 @@ MANIFEST_LIMIT = 64 * 1024 * 1024
 # Fixed codes from receipts (Harbor error types, phases): label-safe or dropped.
 CODE = re.compile(r"[A-Za-z][\w.-]{0,80}")
 
+# The replaced-trial label of a never-started attempt (bench-run `missing_attempt`).
+NEVER_STARTED = "never-started"
+
 # (job folder name, trial folder name): how a trial is identified across jobs.
 TrialKey = tuple[str, str]
 
@@ -181,15 +184,36 @@ def _receipt(root: Path, run: BenchRun, target: Path) -> _Replacement | None:
     partition = _check_parent(run, lineage)
     job = _replacement_job(root, run, receipt, target, partition)
     task = _name(lineage.get("task"))
-    _name(lineage.get("replaced_trial"))
+    if _missing(lineage):
+        # A never-started attempt of an interrupted parent job: it fills a planned slot and
+        # replaces no trial, so it carries nothing that a replacement of a trial would.
+        if lineage.get("replaced_trial") is not None or any(
+            lineage.get(k) for k in ("supersedes", "interrupted", "verified_crash")
+        ):
+            raise ValueError("bench_missing_attempt_lineage")
+    else:
+        _name(lineage.get("replaced_trial"))
     trials = _job_trials(job)
     if len(trials) > 1 or any(_task(t) != task for t in trials):
         raise ValueError("bench_replacement_attempts")
     return _Replacement(rep_id, lineage, partition, job, trials[0] if trials else None)
 
 
+def _missing(lineage: JsonObject) -> bool:
+    return lineage.get("missing_attempt") is True
+
+
 def _replaceable(job: Path, trial: str, lineage: JsonObject) -> bool:
-    """Only finished, errored, never-verified trials (or a recorded verified crash)."""
+    """Only finished, errored, never-verified trials (or a recorded verified crash), or -
+    recorded as interrupted - a trial killed before it wrote any result."""
+    if lineage.get("interrupted") is True:
+        folder = job / trial
+        return (
+            folder.is_dir()
+            and not folder.is_symlink()
+            and not (folder / "result.json").exists()
+            and _task(trial) == lineage.get("task")
+        )
     result = _trial_result(job, trial)
     if not result or _task(trial) != lineage.get("task") or not result.get("exception_info"):
         return False
@@ -204,7 +228,7 @@ def _row(rep: _Replacement, state: str, replaced: str) -> Doc:
     lineage = rep.lineage
     return {
         "id": rep.rep_id,
-        "task": _task(replaced),
+        "task": _name(lineage.get("task")) if replaced == NEVER_STARTED else _task(replaced),
         "replaced_trial": replaced,
         "replaced_error": _code(lineage.get("exception_type")),
         "failure_phase": _code(lineage.get("failure_phase")),
@@ -218,6 +242,8 @@ def _links(run: BenchRun, reps: dict[str, _Replacement]) -> dict[TrialKey, str]:
     """(job, replaced trial) -> the replacement that replaces it; validates each link."""
     links: dict[TrialKey, str] = {}
     for rep_id, rep in reps.items():
+        if _missing(rep.lineage):  # replaces no trial: a chain head of its own
+            continue
         earlier = as_str(rep.lineage.get("supersedes"))
         if earlier is not None and (
             earlier not in reps or earlier == rep_id or reps[earlier].partition != rep.partition
@@ -270,26 +296,29 @@ class _Chains:
             chain.append(nxt)
         return chain
 
-    def resolve(self, key: TrialKey, head: str) -> None:
+    def resolve(self, key: TrialKey | None, head: str) -> None:
+        """`key` is the replaced parent trial; None for a never-started attempt's chain."""
         chain = self.chain(head)
         end = self.reps[chain[-1]]
-        self.replaced[key] = {
-            **_row(self.reps[head], "", key[1]),
-            "role": "replaced",
-            "replaced_by": end.trial,
-        }
+        replaced = key[1] if key else NEVER_STARTED
+        if key is not None:
+            self.replaced[key] = {
+                **_row(self.reps[head], "", replaced),
+                "role": "replaced",
+                "replaced_by": end.trial,
+            }
         for link in chain[:-1]:  # superseded links that did run: evidence too
             rep = self.reps[link]
             if rep.trial:
                 self.replaced[(rep.job.name, rep.trial)] = {
-                    **_row(rep, "superseded", key[1]),
+                    **_row(rep, "superseded", replaced),
                     "role": "replaced",
                     "replaced_by": end.trial,
                 }
         if end.trial is None:
             self.pending += 1
         else:
-            row = _row(end, "", key[1])
+            row = _row(end, "", replaced)
             self.canonical[(end.job.name, end.trial)] = {**row, "role": "canonical"}
 
     def state(self, rep: _Replacement) -> str:
@@ -310,8 +339,15 @@ def replacements(root: Path, run: BenchRun) -> Selection:
     for key, head in chains.links.items():
         if key[0] in parents:  # intermediate links are reached from their chain head
             chains.resolve(key, head)
+    for head, rep in reps.items():
+        if _missing(rep.lineage):
+            chains.resolve(None, head)
     rows = tuple(
-        _row(rep, chains.state(rep), _name(rep.lineage.get("replaced_trial")))
+        _row(
+            rep,
+            chains.state(rep),
+            NEVER_STARTED if _missing(rep.lineage) else _name(rep.lineage.get("replaced_trial")),
+        )
         for rep in reps.values()
     )
     jobs = tuple(run.jobs) + tuple(rep.job for rep in reps.values() if rep.trial)
