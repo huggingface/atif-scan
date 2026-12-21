@@ -315,12 +315,29 @@ def _named(
             yield Found("named", m.span(), m.span("value"))
 
 
+# Procfs records and string/JSON renderings of environment dumps. Only use these
+# boundaries for masking: they are not additional evidence of an exposure.
+_ENV_BREAK = re.compile(r"\x00|\\{1,2}(?:[rn0]|x00|u0000)")
+
+
+def _env_masks(text: str) -> set[str]:
+    """Recover individual values when an earlier NAME=value swallowed later records."""
+    if "=" not in text or not _ENV_BREAK.search(text):
+        return set()
+    return {
+        m["value"]
+        for m in _ENV.finditer(_ENV_BREAK.sub("\n", text))
+        if secret_name(m["name"]) and _masked_value(m["value"])
+    }
+
+
 def values(texts: Iterable[str]) -> frozenset[str]:
     """Distinct credential values in `texts`: used to mask the same secret wherever it
     reappears (a bare value printed on its own line, copied into code)."""
     out: set[str] = set()
     for text in texts:
         out.update(webhooks.values(text))
+        out.update(_env_masks(text))
         for f in find(text):
             out.add(text[f.value[0] : f.value[1]])
     return frozenset(v for v in out if len(v) >= MIN_SECRET_LENGTH)
@@ -329,7 +346,8 @@ def values(texts: Iterable[str]) -> frozenset[str]:
 def mask(text: str, known: Iterable[str] = ()) -> str:
     """Replace every credential value (and any `known` value) with `***`."""
     spans = sorted(f.value for f in find(text))
-    local = webhooks.values(text) | {m["value"] for m in _AUTHORIZATION.finditer(text)}
+    local = webhooks.values(text) | _env_masks(text)
+    local |= {m["value"] for m in _AUTHORIZATION.finditer(text)}
     for value in sorted((set(known) | local) - {""}, key=len, reverse=True):
         start = text.find(value)
         while start != -1:

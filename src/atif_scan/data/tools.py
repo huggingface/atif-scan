@@ -5,13 +5,15 @@ and argument values classified into channels (command, path, query, URL, payload
 from __future__ import annotations
 
 import re
+import shlex
+from collections import Counter
 from collections.abc import Iterator, Mapping
 from typing import TypeGuard
 
 from . import jslit, pylit
 from .content import content
 from .jsonval import JsonObject, as_list, as_object, is_object
-from .model import Channel, Content
+from .model import Channel, Content, ToolCall
 
 # Tool categories observed in real agent exports. Extend with a regression test per alias.
 TOOLS = {
@@ -417,8 +419,20 @@ def _harness_tool(name: str) -> bool:
     return _normalize_action(name, None) != "other"
 
 
+def _argument_literals(calls: list[tuple[str, object]]) -> Counter[tuple[str, str, str]]:
+    return Counter(
+        (name, key, text)
+        for name, args in calls
+        for key, value in as_object(args).items()
+        for text in pylit.strings(value)
+    )
+
+
 def program_fields(
-    args: object, name: str = "exec", calls: list[tuple[str, object]] | None = None
+    args: object,
+    name: str = "exec",
+    calls: list[tuple[str, object]] | None = None,
+    recorded: list[tuple[str, object]] | None = None,
 ) -> tuple[Field, ...]:
     """A tool program's own constants beyond the arguments read as its calls (see
     `jslit.program_strings`, `pylit.program_strings`): one unclassified argument field per
@@ -431,8 +445,11 @@ def program_fields(
     if not isinstance(program, str):
         found: list[str] = []
     elif name in PYTHON_PROGRAM_TOOLS:
-        read = {text for _, argument in calls or () for text in pylit.strings(argument)}
-        found = pylit.program_strings(program, read)
+        read = _argument_literals(calls or [])
+        if recorded is not None:
+            # A runtime value alone doesn't tie a literal to the dispatched tool.
+            read &= _argument_literals(recorded)
+        found = pylit.program_strings(program, (text for _, _, text in read.elements()))
     else:
         found = jslit.program_strings(program)
     literals = tuple((Channel.ARGUMENTS, content(text)) for text in found)
@@ -539,6 +556,21 @@ def argv(value: object) -> TypeGuard[list[str]]:
     return isinstance(value, list) and bool(value) and all(isinstance(v, str) for v in value)
 
 
+def shell_source(call: ToolCall, text: str) -> str:
+    """Restore recorded argv boundaries for parsing, never for display or execution.
+
+    A command field flattens arrays for text consumers. Shell syntax in an ordinary
+    argument is inert; a shell's own script operand should be parsed as one unit.
+    Keep locators on the original field, not offsets in this reconstructed form.
+    """
+    for key, value in (call.arguments or {}).items():
+        if _norm(key) in COMMAND_KEYS and isinstance(value, tuple):
+            words = list(value)
+            if argv(words) and " ".join(words) == text:
+                return shlex.join(words)
+    return text
+
+
 # Key conventions checked after the value shape, in order (see `classify`).
 KEY_CHANNELS = (
     (COMMAND_KEYS, Channel.COMMAND),
@@ -616,11 +648,19 @@ HOST_PATH_VALUE = re.compile(r"[A-Za-z]:[\\/]|\\\\[^\\\s]")
 def host_paths(tool: str, args: object) -> list[str]:
     """Arguments naming a file on the harness host: by key on any call, by a Windows
     shape on a write (copied into the sandbox)."""
+    raw = _quoted_target_removed(dict(args) if isinstance(args, Mapping) else args)
     return [
         value
-        for key, value in leaves(dict(args) if isinstance(args, Mapping) else args)
+        for key, value in leaves(raw)
         if isinstance(value, str)
-        and (_norm(key) in HOST_PATH_KEYS or (tool == "write" and HOST_PATH_VALUE.match(value)))
+        and (
+            _norm(key) in HOST_PATH_KEYS
+            or (
+                tool == "write"
+                and _norm(key) not in WRITE_TEXT_KEYS
+                and HOST_PATH_VALUE.match(value)
+            )
+        )
     ]
 
 
@@ -628,6 +668,7 @@ def host_paths(tool: str, args: object) -> list[str]:
 # arguments): muse-code `edit_file` {find, replace}, LemonCrow `edits: [{old, new}]`,
 # dtcoder `apply_patch` {patch_text}.
 CONTENT_KEYS = _keys("replace", "replacement", "new", "patchtext")
+WRITE_TEXT_KEYS = PAYLOAD_KEYS | QUOTED_KEYS | CONTENT_KEYS | _keys("old", "filetext")
 
 
 def _contents_unrecorded(args: object, fields: tuple[Field, ...]) -> bool:

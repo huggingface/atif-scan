@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import cached_property
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
@@ -14,6 +15,27 @@ if TYPE_CHECKING:
 
     from .web_activity import WebActivity
     from .web_inputs import WebInput
+
+
+class TraceError(ValueError):
+    """Messages contain fixed error codes only, never input snippets or filenames."""
+
+
+def freeze(value: object) -> object:
+    if isinstance(value, dict):
+        return freeze_object(value)
+    if isinstance(value, list):
+        return tuple(freeze(v) for v in value)
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    raise TraceError("invalid_argument_value")
+
+
+def freeze_object(value: object) -> Mapping[str, object]:
+    """A read-only copy of a dict with string keys (a caller's own dict may have others)."""
+    if not isinstance(value, dict) or any(not isinstance(k, str) for k in value):
+        raise TraceError("invalid_argument_keys")
+    return MappingProxyType({k: freeze(v) for k, v in value.items()})
 
 
 class Channel(StrEnum):
@@ -115,8 +137,7 @@ class ToolCall:
     # observation; runtime dispatch ledgers do not establish child output visibility.
     result_id: str | None = field(default=None, repr=False)
     web_input: WebInput | None = field(default=None, repr=False)
-    # Web actions of a derived call, from static or runtime-recorded arguments
-    # (which, like `web_input`'s, are not kept in `arguments`); None otherwise.
+    # Derived web actions, including inferred calls without recorded arguments.
     web_activity: WebActivity | None = field(default=None, repr=False)
 
     # Validated provider status; absent/unrecognized metadata remains unknown.
@@ -133,8 +154,7 @@ class ToolCall:
     exact_result: bool = False
     # Static candidates may supply loci to scan without being extra dispatches.
     counts_as_call: bool = True
-    # Legacy nested dispatches and raw string inputs retain only classified fields.
-    # Compare their values privately without duplicating the payload.
+    # Raw string inputs retain only classified fields. Compare values privately.
     dispatch_digest: bytes | None = field(default=None, repr=False, compare=False)
     # A raw preview can be comparable even when the full arguments are unavailable.
     argument_evidence: Literal["recorded", "partial", "inferred"] = "recorded"
