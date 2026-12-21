@@ -9,20 +9,20 @@ from __future__ import annotations
 import ast
 import json
 import re
-import shlex
 from dataclasses import dataclass, field
 from urllib.parse import parse_qsl, urlsplit
 
 from . import jsonval, shell
+from .download_cli import HttpCli, command_introspection, http_cli
 from .model import Channel, Locator, Surface, Trace
 from .pysource import parse_module
 from .search_requests import (
-    VALUE_OPTIONS,
-    RequestRead,
     command_requests,
+    gh_code_search_hint,
     literal_http_target,
     url_request,
 )
+from .url_candidates import UrlBudget, direct_url, extract_urls
 
 MAX_TEXT = 512_000
 MIN_NUMERIC_DIGITS = 6
@@ -58,10 +58,11 @@ class CodeSearchRead:
 
 def service_for(url: str) -> str | None:
     """Exact hosts and paths only, not URL-looking strings inside query/payloads."""
-    if not literal_http_target(url):
+    target = direct_url(url)
+    if target is None or not literal_http_target(target):
         return None
     try:
-        parts = urlsplit(url)
+        parts = urlsplit(target)
         if parts.username or parts.password or parts.port not in {None, 80, 443}:
             return None
         service = ENDPOINTS.get((parts.hostname, parts.path.rstrip("/")))
@@ -72,44 +73,8 @@ def service_for(url: str) -> str | None:
         return None
 
 
-def _option_value(option: str, value: str, targets: list[str], bodies: list[str]) -> None:
-    if option == "--url":
-        targets.append(value)
-    elif option in {"-d", "--data", "--data-raw", "--data-binary", "--json"}:
-        bodies.append(value)
-
-
-def _curl_words(command: shell.Command) -> tuple[list[str], list[str], bool]:
-    """Only documented literal options; unknown option values are not URL targets."""
-    words = [word for word, _ in command.argv()[1:]]
-    targets: list[str] = []
-    bodies: list[str] = []
-    i = 0
-    while i < len(words):
-        word = words[i]
-        option, sep, attached = word.partition("=")
-        if option in VALUE_OPTIONS | {"--url", "--json", "-O", "--output-document"}:
-            value = attached if sep else (words[i + 1] if i + 1 < len(words) else "")
-            i += 1 if sep else 2
-            if not value:
-                return targets, bodies, False
-            _option_value(option, value, targets, bodies)
-        elif _switch(word, command.name):
-            i += 1
-        elif word.startswith("-"):
-            return targets, bodies, False
-        else:
-            targets.append(word)
-            i += 1
-    return targets, bodies, all(literal_http_target(url) for url in targets)
-
-
-def _switch(word: str, name: str | None) -> bool:
-    return bool(
-        word in {"--silent", "--show-error", "--fail", "--get", "--location", "--compressed"}
-        or re.fullmatch(r"-[sfSLGq]+", word)
-        or (name == "wget" and word in {"-qO-", "-O-"})
-    )
+def _http_cli_complete(cli: HttpCli) -> bool:
+    return cli.complete and all(literal_http_target(url) for url in cli.targets)
 
 
 def _post_body(body: str, at: Locator) -> CodeSearchRead:
@@ -124,28 +89,34 @@ def _post_body(body: str, at: Locator) -> CodeSearchRead:
     return CodeSearchRead((CodeSearchRequest("searchcode", at, (query,), repo),))
 
 
-def _post_method(words: list[str]) -> bool:
-    methods = [words[i + 1] for i, word in enumerate(words[:-1]) if word in {"-X", "--request"}] + [
-        word.partition("=")[2] for word in words if word.startswith("--request=")
-    ]
-    return all(method.upper() == "POST" for method in methods) and not any(
-        word in {"-G", "--get", "-I", "--head"} for word in words
-    )
+def _post_method(cli: HttpCli) -> bool:
+    for option, value in cli.options:
+        if option in {"-G", "--get", "-I", "--head"}:
+            return False
+        if option in {"-X", "--request"} and (value is None or value.upper() != "POST"):
+            return False
+    return True
 
 
 def _post_request(command: shell.Command, at: Locator) -> CodeSearchRead:
     """Read only a bounded literal curl JSON body, never file-backed data."""
     if command.name != "curl":
         return CodeSearchRead()
-    targets, bodies, complete = _curl_words(command)
-    if not any(service_for(url) == "searchcode" for url in targets):
+    cli = http_cli(command)
+    complete = _http_cli_complete(cli)
+    if not any(service_for(url) == "searchcode" for url in cli.targets):
         return CodeSearchRead(complete=complete)
+    bodies = [
+        value
+        for option, value in cli.options
+        if option in {"-d", "--data", "--data-raw", "--data-binary", "--json"} and value is not None
+    ]
     valid = (
         complete
-        and len(targets) == 1
+        and len(cli.targets) == 1
         and len(bodies) == 1
         and len(bodies[0]) <= MAX_TEXT
-        and _post_method([word for word, _ in command.argv()[1:]])
+        and _post_method(cli)
     )
     return _post_body(bodies[0], at) if valid else CodeSearchRead(complete=False)
 
@@ -228,39 +199,9 @@ def _safe_python(code: str) -> bool:
     return all(_python_statement(node, modules, responses) for node in tree.body)
 
 
-def _introspection(command: shell.Command) -> bool:
-    """The shell reader unwraps command -v/-V; neither invokes the named program."""
-    prefix = command.words[: len(command.words) - len(command.argv())]
-    return any(
-        word.rsplit("/", 1)[-1] == "command"
-        and any(
-            option in {"--help", "--version"} or bool(re.fullmatch(r"-[p]*[vV][p]*", option))
-            for option in prefix[i + 1 :]
-        )
-        for i, word in enumerate(prefix)
-    )
-
-
-def _executable_requests(text: str, script: shell.Script) -> RequestRead:
-    if not any(_introspection(command) for command in script.commands):
-        return command_requests(text)
-    if script.bodies:
-        return RequestRead(complete=False)
-    reads = [
-        command_requests(shlex.join(command.words))
-        for command in script.commands
-        if not _introspection(command) and command.name in {"curl", "wget", "python", "python3"}
-    ]
-    return RequestRead(
-        tuple(request for read in reads for request in read.requests),
-        all(read.complete for read in reads),
-    )
-
-
-def _safe_commands(text: str) -> bool:
-    script = shell.parse(text)
+def _safe_commands(text: str, script: shell.Script) -> bool:
     if not script.complete or re.search(
-        r"(?:\bfunction\s+|\b(?:curl|wget)\s*\(\s*\)|\balias\s+(?:curl|wget)=)",
+        r"(?:\bfunction\s+|\b(?:curl|wget|gh)\s*\(\s*\)|\balias\s+(?:curl|wget|gh)=)",
         text,
     ):
         return False
@@ -268,10 +209,10 @@ def _safe_commands(text: str) -> bool:
 
 
 def _safe_command(command: shell.Command, script: shell.Script, text: str) -> bool:
-    if _introspection(command) or command.name not in {"curl", "wget", "python", "python3"}:
+    if command_introspection(command) or command.name not in {"curl", "wget", "python", "python3"}:
         return True
     if command.name in {"curl", "wget"}:
-        return _curl_words(command)[2]
+        return _http_cli_complete(http_cli(command))
     words = [word for word, _ in command.argv()[1:]]
     if "-c" in words:
         index = words.index("-c") + 1
@@ -287,10 +228,10 @@ def _safe_command(command: shell.Command, script: shell.Script, text: str) -> bo
 def _command_code_search(surface: Surface) -> CodeSearchRead:
     text = surface.content.text
     script = shell.parse(text)
-    parsed = _executable_requests(text, script)
-    if not _safe_commands(text):
+    if not _safe_commands(text, script):
         return CodeSearchRead(complete=False)
-    posts = [_post_request(c, surface.at) for c in script.commands if not _introspection(c)]
+    parsed = command_requests(text)
+    posts = [_post_request(c, surface.at) for c in script.commands if not command_introspection(c)]
     if not parsed.complete and not any(p.requests for p in posts):
         return CodeSearchRead(complete=False)
     found = [
@@ -299,7 +240,7 @@ def _command_code_search(surface: Surface) -> CodeSearchRead:
         if (service := service_for(r.url)) is not None and service != "searchcode"
     ]
     found += [r for p in posts for r in p.requests]
-    return CodeSearchRead(tuple(found), all(p.complete for p in posts))
+    return CodeSearchRead(tuple(found), parsed.complete and all(p.complete for p in posts))
 
 
 def surface_code_search(surface: Surface) -> CodeSearchRead:
@@ -325,25 +266,32 @@ def surface_code_search(surface: Surface) -> CodeSearchRead:
     return CodeSearchRead(found, literal_http_target(text))
 
 
-def _possibly_relevant(text: str) -> bool:
+_SERVICE_HOSTS = frozenset(host for host, _ in ENDPOINTS)
+
+
+def _possibly_relevant(surface: Surface, budget: UrlBudget) -> bool:
     """Coverage hint only, never positive evidence or a query fingerprint."""
-    for match in re.finditer(r"https?://[^\s\"\'<>]+", text):
-        try:
-            parts = urlsplit(match.group())
-            if parts.hostname in {host for host, _ in ENDPOINTS}:
-                return True
-        except ValueError:
-            continue
-    return False
+    text = surface.content.text
+    if (
+        surface.tool == "shell"
+        and len(text) <= MAX_TEXT
+        and any(gh_code_search_hint(command) for command in shell.parse(text).commands)
+    ):
+        return True
+    found = extract_urls(text, budget)
+    return not found.complete or any(
+        c.host in _SERVICE_HOSTS and not c.embedded for c in found.candidates
+    )
 
 
 def code_search_requests(trace: Trace) -> CodeSearchRead:
     requests = []
     complete = True
+    budget = UrlBudget()
     for surface in trace.agent_surfaces():
         read = surface_code_search(surface)
         requests.extend(read.requests)
-        if not read.complete and _possibly_relevant(surface.content.text):
+        if not read.complete and _possibly_relevant(surface, budget):
             complete = False
     return CodeSearchRead(tuple(requests), complete)
 
@@ -453,30 +401,43 @@ def fingerprint_request(request: CodeSearchRequest, anchors: PromptAnchors) -> b
     return any(m.group() in tokens for q in request.queries for m in TOKEN.finditer(q))
 
 
-def _stdout_options(words: list[str], name: str | None) -> bool:
-    options = {w.partition("=")[0] for w in words}
+def _stdout_options(cli: HttpCli, name: str | None) -> bool:
     risky = {
         "-w",
         "--write-out",
+        "-L",
         "--location",
-        "-K",
-        "--config",
         "-i",
         "--include",
         "-o",
         "--output",
-        "--output-document",
         "--resolve",
         "--connect-to",
         "-x",
         "--proxy",
         "-e",
         "--referer",
-        "--request-target",
+        "--interface",
+        "-T",
+        "--upload-file",
+        "-I",
+        "--head",
+        "--spider",
+        "--execute",
+        "-P",
+        "--directory-prefix",
+        "-O",
+        "--remote-name",
+        "-J",
+        "--remote-header-name",
     }
-    if options.intersection(risky) or any(re.fullmatch(r"-[A-Za-z]*L[A-Za-z]*", w) for w in words):
+    if any(option in risky for option, _ in cli.options):
         return False
-    return name != "wget" or any(w in {"-qO-", "-O-"} for w in words)
+    if name == "wget":
+        return any(option in {"-O", "--output-document"} for option, _ in cli.options) and all(
+            value == "-" for option, value in cli.options if option in {"-O", "--output-document"}
+        )
+    return True
 
 
 def single_response_producer(surface: Surface) -> bool:
@@ -493,16 +454,15 @@ def single_response_producer(surface: Surface) -> bool:
     if not script.complete or len(script.commands) != 1:
         return False
     command = script.commands[0]
-    words = [w for w, _ in command.argv()[1:]]
-    targets, _, complete = _curl_words(command)
+    cli = http_cli(command)
     return (
-        complete
-        and not _introspection(command)
-        and command.name in {"curl", "wget"}
+        command.name in {"curl", "wget"}
+        and _http_cli_complete(cli)
+        and not cli.display_only
         and not command.redirects
         and not command.substituted
         and not command.background
         and not command.repeated
-        and _stdout_options(words, command.name)
-        and len(targets) == 1
+        and _stdout_options(cli, command.name)
+        and len(cli.targets) == 1
     )

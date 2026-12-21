@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from .model import Channel
+from .url_candidates import direct_url
 
 if TYPE_CHECKING:
     from .model import ToolCall
@@ -29,7 +30,7 @@ class WebInput:
 def _target(value: object) -> WebInput:
     if not isinstance(value, str) or not value.strip():
         return WebInput(False, False)
-    if value.startswith(("https://", "http://")):
+    if direct_url(value) is not None:
         return WebInput(True, True)
     # Historical exports can omit the reference-producing result, or reuse IDs
     # across compactions. Literal IDs prove an input, never a unique source link.
@@ -73,5 +74,11 @@ def web_input(call: ToolCall) -> WebInput:
         return parsed
     wanted = Channel.QUERY if call.tool == "web_search" else Channel.URL
     fields = [c for ch, c in call.fields if ch == wanted]
+    if wanted == Channel.URL:
+        targets = [_target(c.text) if c.understood else WebInput(False, False) for c in fields]
+        return WebInput(
+            bool(targets) and all(target.recorded for target in targets),
+            bool(targets) and all(target.source_known for target in targets),
+        )
     known = bool(fields) and all(c.understood and bool(c.text.strip()) for c in fields)
     return WebInput(known, known)

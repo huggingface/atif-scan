@@ -47,7 +47,7 @@ class SearchCandidates:
                 continue
             read = surface_requests(surface)
             candidates += len(read.requests)
-            known += sum(bool(SEARCH_ENDPOINT.search(r.url)) for r in read.requests)
+            known += sum(bool(SEARCH_ENDPOINT.match(r.url)) for r in read.requests)
             if read.requests:
                 hits.append(surface.at)
             if not read.complete:

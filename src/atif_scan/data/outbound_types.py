@@ -9,7 +9,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl
+
+from .url_syntax import HttpUrl, parse_http
 
 if TYPE_CHECKING:
     from .model import Locator
@@ -72,20 +74,16 @@ def _address_destination(host: str) -> Destination:
 
 def destination(target: str) -> Destination:
     """No resolution: private literals and local names are not external transfers."""
-    try:
-        url = urlsplit(target)
-        host = (url.hostname or "").lower().rstrip(".")
-        valid = (
-            url.scheme in {"http", "https"}
-            and bool(host)
-            and url.username is None
-            and url.password is None
-            and (url.port is None or 0 < url.port < MAX_CHARS)
-            and not re.search(r"[\s\\$`{}]", target)
-        )
-    except ValueError:
-        return Destination.UNKNOWN
-    return _address_destination(host) if valid else Destination.UNKNOWN
+    parsed = _target(target)
+    return _address_destination(parsed.host) if parsed else Destination.UNKNOWN
+
+
+def _target(value: str) -> HttpUrl | None:
+    # Read only the actual operand. A redirect parameter is not evidence of
+    # sending the outer request's headers or body to the embedded destination.
+    if re.search(r"[\s\\$`{}]", value):
+        return None
+    return parse_http(value)
 
 
 def scalar(value: object) -> str:
@@ -157,10 +155,13 @@ def request(
     target = scalar(target)
     if method not in METHODS or len(carriers) > MAX_ITEMS:
         raise ValueError("unsupported_request")
-    category = destination(target)
+    canonical = _target(target)
+    if not canonical:
+        raise ValueError("unknown_target")
+    category = _address_destination(canonical.host)
     if category == Destination.UNKNOWN:
         raise ValueError("unknown_target")
-    query = urlsplit(target).query
+    query = canonical.query
     carriers = [
         *carriers,
         *(Carrier(Role.QUERY, k, v) for k, v in parse_qsl(query, max_num_fields=MAX_ITEMS)),
