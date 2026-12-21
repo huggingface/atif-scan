@@ -46,7 +46,8 @@ UNKNOWN_CALL = ("?", UNREAD)
 DYNAMIC = frozenset(
     {"eval", "exec", "compile", "getattr", "globals", "locals", "vars", "__import__"}
 )
-BUILTINS = frozenset(dir(builtins)) - DYNAMIC
+BUILTIN_NAMES = frozenset(dir(builtins))
+BUILTINS = BUILTIN_NAMES - DYNAMIC
 
 
 class _ReadLimit(Exception):
@@ -422,32 +423,52 @@ _PATCH = re.compile(r"^\*\*\* (?:Begin Patch|End Patch|(?:Add|Update|Delete) Fil
 _WORDY = re.compile(r"\S[\s/.:-]|[/.:-]\S")
 
 
-def program_strings(program: str, read: set[str]) -> list[str]:
+def program_strings(program: str, read: Iterable[str]) -> list[str]:
     """The program's string literals and f-string text (holes are a space), in source
     order, except text already read as a call argument (`read`), patch text and lone
     words: the constants a computed argument is built from. Nothing is executed."""
     tree = parse(program)
     if tree is None:
         return []
+    # Account for occurrences, not just values: the same text may also appear
+    # independently in a direct Python operation.
+    remaining = Counter(read)
     out: list[str] = []
-    for text in _literals(tree):
-        if text not in read and _WORDY.search(text.strip()) and not _PATCH.search(text):
+    direct = _python_inputs(tree)
+    for node, text in _literals(tree):
+        if node not in direct and remaining[text]:
+            remaining[text] -= 1
+        elif _WORDY.search(text.strip()) and not _PATCH.search(text):
             out.append(text)
     return out
 
 
-def _literals(tree: ast.Module) -> list[str]:
+def _python_inputs(tree: ast.Module) -> set[ast.expr]:
+    """A builtin or method's literal input isn't a dispatch argument, even when
+    a tool's computed input (e.g. joined text) happens to have the same value."""
+    direct: set[ast.expr] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Name) and node.func.id not in BUILTIN_NAMES:
+            continue
+        direct.update(node.args)
+        direct.update(kw.value for kw in node.keywords)
+    return direct
+
+
+def _literals(tree: ast.Module) -> list[tuple[ast.expr, str]]:
     inside: set[int] = set()  # constants that are part of an f-string
-    found: list[tuple[tuple[int, int], str]] = []
+    found: list[tuple[ast.expr, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.JoinedStr):
             parts = [_fstring_part(v) for v in node.values]
             inside.update(id(v) for v in ast.walk(node) if isinstance(v, ast.Constant))
-            found.append(((node.lineno, node.col_offset), "".join(parts)))
+            found.append((node, "".join(parts)))
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
             if id(node) not in inside:
-                found.append(((node.lineno, node.col_offset), node.value))
-    return [text for _, text in sorted(found, key=lambda f: f[0])]
+                found.append((node, node.value))
+    return sorted(found, key=lambda f: _start(f[0]))
 
 
 def _fstring_part(node: ast.expr) -> str:

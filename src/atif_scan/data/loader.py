@@ -10,14 +10,13 @@ import json
 import re
 from dataclasses import replace
 from datetime import UTC, datetime
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal
 
 from . import jslit
 from .content import content
 from .harness_messages import delivery_observations
 from .jsonval import JsonObject, as_list, as_object, as_str, compact_json, count, is_object
-from .model import Content, Observation, Step, ToolCall, Trace
+from .model import Content, Observation, Step, ToolCall, Trace, TraceError, freeze_object
 from .pairing import drop_rejected_unknowns, reconstruct_observation_links
 from .ptc import apply_ledger, argument_digest
 from .tools import (
@@ -52,17 +51,12 @@ from .web_activity import activity
 from .web_inputs import parse_web_input
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
     from pathlib import Path
 
 # TB4 leaderboard traces reach ~192 MiB (legacy-utility-triage: ~900 base64 screenshots).
 # That one loads in ~1 s and peaks at ~790 MiB RSS, so 256 MiB covers every TB4 trace with
 # headroom; larger files are rejected (reported, never cleared).
 MAX_BYTES = 256 * 1024 * 1024
-
-
-class TraceError(ValueError):
-    """Messages contain fixed error codes only, never input snippets or filenames."""
 
 
 def timestamp(value: object) -> datetime | None:
@@ -73,23 +67,6 @@ def timestamp(value: object) -> datetime | None:
     except ValueError:
         return None
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
-
-
-def freeze(value: object) -> object:
-    if isinstance(value, dict):
-        return freeze_object(value)
-    if isinstance(value, list):
-        return tuple(freeze(v) for v in value)
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    raise TraceError("invalid_argument_value")
-
-
-def freeze_object(value: object) -> Mapping[str, object]:
-    """A read-only copy of a dict with string keys (a caller's own dict may have others)."""
-    if not isinstance(value, dict) or any(not isinstance(k, str) for k in value):
-        raise TraceError("invalid_argument_keys")
-    return MappingProxyType({k: freeze(v) for k, v in value.items()})
 
 
 SCHEMA_VERSION = re.compile(r"ATIF-v1\.\d+(?:\.\d+)?")
@@ -210,14 +187,10 @@ def parse_step(index: int, value: object, declared: Declared | None = None) -> S
         copied,
         as_object(raw.get("extra")).get("tool_call_details"),
         declared,
+        raw.get("observation"),
     )
     observations = parse_observations(raw.get("observation"))
     observations = reconstruct_observation_links(calls[: len(raw_calls)], observations)
-    calls = apply_ledger(
-        calls,
-        raw.get("observation"),
-        {call_id: args for _, call_id, args in map(_call_parts, raw_calls)},
-    )
     calls = drop_rejected_unknowns(calls, observations)
     message = content(raw.get("message"))
     delivery = None if observations or raw_calls else delivery_observations(raw)
@@ -254,6 +227,7 @@ def parse_calls(
     copied: bool,
     details: object = None,
     declared: Declared | None = None,
+    observation: object = None,
 ) -> list[ToolCall]:
     """A step's recorded calls, then the calls read from their tool programs (so recorded
     positions stay stable)."""
@@ -263,6 +237,7 @@ def parse_calls(
     call_ids: set[str] = set()
     calls: list[ToolCall] = []
     program: list[ProgramCall] = []
+    sources: dict[str, tuple[object, list[tuple[str, object]]]] = {}
     for call_index, raw in enumerate(raw_calls):
         name, call_id, args = _call_parts(raw)
         # An empty id (Codex's hosted web tool) links nothing, so it can't collide.
@@ -292,10 +267,12 @@ def parse_calls(
                 dispatch_digest=argument_digest(args) if isinstance(args, str) else None,
             )
         )
-        program.extend((call_id, name, inner_name, a) for inner_name, a in inner or ())
+        if inner is not None:
+            sources[call_id] = (args, inner)
+            program.extend((call_id, name, inner_name, a) for inner_name, a in inner)
     recorded = len(calls)
     calls.extend(_program_call(recorded + k, k, found) for k, found in enumerate(program))
-    return calls
+    return apply_ledger(calls, observation, sources) if observation is not None else calls
 
 
 def call_status(

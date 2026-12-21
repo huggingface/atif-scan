@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 from .jsonval import as_list, as_object, as_str, compact_json, is_object
-from .model import ToolCall
+from .model import ToolCall, freeze_object
 from .tools import PYTHON_PROGRAM_TOOLS, call_fields, computed_fields, program_fields, program_tool
 from .web_activity import activity
 from .web_inputs import parse_web_input
@@ -114,25 +114,28 @@ def _call(dispatch: Dispatch, parent: ToolCall) -> ToolCall:
         computed_fields(tool) if args is None else call_fields(tool, args, name=name),
         dispatch.id,
         f"{parent.name}>{name}",
-        None,
+        freeze_object(args) if args is not None else None,
         result_id=parent.id,
         web_input=parse_web_input(name, args),
         web_activity=activity(name, tool, args),
         provenance="runtime_recorded",
         ptc_status=dispatch.status,
         ptc_is_error=dispatch.is_error,
-        dispatch_digest=argument_digest(args),
     )
 
 
 def _replace_program(
-    calls: list[ToolCall], parent: ToolCall, args: object, ledger: list[Dispatch]
+    calls: list[ToolCall],
+    parent: ToolCall,
+    args: object,
+    inferred: list[tuple[str, object]],
+    ledger: list[Dispatch],
 ) -> list[ToolCall]:
     complete = all(d.status == "completed" for d in ledger)
-    # Keep source literal scanning, including arguments of calls the ledger replaces,
-    # under the existing literal-reader rules. General Python operations stay unresolved:
-    # open()/Path()/os calls and persisted helpers can bypass the dispatch ledger.
-    fields = program_fields(args, parent.name) + computed_fields("other")
+    # Don't rescan a confirmed dispatch's inputs on the generic arguments channel.
+    # Unmatched source literals and the possibility of direct Python I/O remain.
+    recorded = [(d.tool, d.arguments) for d in ledger if d.status == "completed"]
+    fields = program_fields(args, parent.name, inferred, recorded) + computed_fields("other")
     kept = [
         replace(c, fields=fields) if c.index == parent.index else c
         for c in calls
@@ -142,7 +145,9 @@ def _replace_program(
 
 
 def apply_ledger(
-    calls: list[ToolCall], observation: object, sources: Mapping[str, object]
+    calls: list[ToolCall],
+    observation: object,
+    sources: Mapping[str, tuple[object, list[tuple[str, object]]]],
 ) -> list[ToolCall]:
     """Replace inferred dispatches only for valid completed ledgers; partial ones add
     runtime evidence alongside static fallback. Absent/invalid metadata changes nothing.
@@ -158,6 +163,7 @@ def apply_ledger(
             continue
         ledger = recorded_dispatches(observation, parent.id, reserved)
         if ledger is not None:
-            calls = _replace_program(calls, parent, sources[parent.id], ledger)
+            args, inferred = sources.get(parent.id, (None, []))
+            calls = _replace_program(calls, parent, args, inferred, ledger)
             reserved.update(d.id for d in ledger)
     return [replace(c, index=i) for i, c in enumerate(calls)]
