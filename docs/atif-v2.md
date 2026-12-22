@@ -48,7 +48,8 @@ be unfinished or lack fields required in the consolidated document.
 Normal scans keep media references as evidence, without following them.
 `inputs[].atif_v2.media` reports counts, not paths, digests or payloads.
 Occurrences are native parts and nested receipts, excluding copied context;
-staging is separate. Provider reports count **attempts**, including retries,
+staging is separate. `blob_references` includes both recorded and staged
+references, not unique files. Provider reports count **attempts**, including retries,
 not unique images or successful deliveries. Missing reports do not prove
 unchanged input. In Python, `Trace.v2_media` separates `groups`, `transforms`,
 `attempts` and `gaps`; declared hashes are not verified media IDs. A recorded
@@ -64,13 +65,41 @@ This separate command checks a **local** v2 recording, replaying a journal
 first. It checks legacy inline data and exact sibling
 `blobs/sha256/<first-two-hex-digits>/<sha256>` files against recorded sizes and
 digests. It never fetches URLs, walks the directory, scans arbitrary extension
-fields or calls a model. It requires safe no-follow file access for blobs,
+fields or calls a model. It requires POSIX descriptor-relative no-follow access,
 rejects links, and limits blobs to 64 MiB each and 256 MiB distinct in total.
 The JSON result counts `inline`, `blobs`, `unique_blobs` and `unavailable`.
+Each blob reference counts once in `blobs`; the verifier reads each digest
+once across native parts, receipts and staging. For fast-agent `tool_media`
+(version 1, media version 1), only an inline-origin `attach_media` descriptor
+with `retention: "blob"` and a direct `source` owns retained bytes. Its flat
+MIME, SHA-256 and byte count must agree with the source. Older digest-only
+staging observations, URLs, previews and transform metadata own no payload.
 Exit 2 means the recording or a payload could not be verified, including a
-digest-only native part. Staging-only descriptors are not retained payloads.
+digest-only native part or an invalid staged blob declaration.
 This checks media integrity, not authorship, completeness of capture or
 privacy. It does not change the normal scan or its transcript cache.
+
+### Private extraction
+
+```bash
+atif-scan verify-media run.atif-e.jsonl --extract /private/review/run-media
+```
+
+`--extract DIR` is opt-in. Choose an existing, trusted private parent outside
+the repository. The destination must **not exist**, even as an empty directory
+or symlink. The command buffers verified payloads (at most 4,096 distinct files
+and 256 MiB combined across inline media and blobs) and creates the directory
+only if all checks pass and `unavailable` is zero. Output is still counts only;
+an extraction failure also exits 2.
+
+Each distinct payload is written once as `<sha256>.<extension>` (`0600` in a
+`0700` directory). A fixed map uses `source.media_type`, for example `image/png`
+→ `.png`, `image/jpeg` → `.jpg`, `audio/mpeg` → `.mp3`, `video/mp4` → `.mp4`
+and `application/pdf` → `.pdf`. Unknown or conflicting suffixes become `.bin`.
+Optional `source.filename` must be a string, including on staged blobs. It is
+never used as a path, a suffix or a report field. These raw files may contain
+secrets or malicious content; a matching digest does not validate file type
+or make a file safe to open.
 
 ## What the scanner checks
 

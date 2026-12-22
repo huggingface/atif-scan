@@ -19,11 +19,19 @@ def main(argv: list[str]) -> int:
         allow_abbrev=False,
     )
     parser.add_argument("recording", type=Path)
+    parser.add_argument(
+        "--extract",
+        type=Path,
+        metavar="DIR",
+        help="After full verification, save private payloads by digest in a new directory. "
+        "Its parent must already exist. Treat the files as untrusted.",
+    )
     args = parser.parse_args(argv)
     try:
-        totals = verify_media(args.recording)
+        totals = verify_media(args.recording, extract=args.extract)
     except (OSError, ValueError, RecursionError, OverflowError):
-        print("atif-scan verify-media: cannot verify local ATIF media", file=sys.stderr)
+        action = "verify or extract" if args.extract is not None else "verify"
+        print(f"atif-scan verify-media: cannot {action} local ATIF media", file=sys.stderr)
         return 2
     print(json.dumps(asdict(totals)))
     return 2 if totals.unavailable else 0

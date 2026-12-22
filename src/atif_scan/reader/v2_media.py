@@ -113,6 +113,11 @@ def _claims_match(source: JsonObject, digest: str, size: int) -> bool:
     )
 
 
+def valid_filename(source: JsonObject) -> bool:
+    """ATIF filename is optional string metadata. Never retain or resolve it."""
+    return "filename" not in source or as_str(source["filename"]) is not None
+
+
 def inline_media(part: JsonObject) -> Media | None:
     """Decode only exact inline media whose MIME, declared size and digest agree."""
     if _kind(part.get("type")) is None:
@@ -121,17 +126,81 @@ def inline_media(part: JsonObject) -> Media | None:
     if retention in ("blob", "digest_only"):
         return None
     source = as_object(part.get("source"))
+    if not valid_filename(source):
+        return None
     return _inline(part, source, _mime(source.get("media_type")))
+
+
+def _blob_uri(digest: str) -> str:
+    return f"blobs/sha256/{digest[:2]}/{digest}"
+
+
+def blob_identity(source: JsonObject) -> tuple[str, int]:
+    """Recognize only the exact digest-derived locator; never use it to open a file."""
+    digest = _sha(source.get("digest"), urn=True)
+    size = count(source.get("size_bytes"))
+    if not digest or size is None or source.get("uri") != _blob_uri(digest):
+        raise ValueError("invalid_blob_reference")
+    return digest, size
+
+
+def _staged_owner(raw: JsonObject) -> bool:
+    return (
+        raw.get("origin") == "attach_media"
+        and raw.get("source_kind") == "inline"
+        and count(raw.get("index")) is not None
+        and count(raw.get("ordinal")) is not None
+        and bool(as_str(raw.get("action_id")))
+        and bool(as_str(raw.get("occurrence_id")))
+        and "type" not in raw
+        and "extensions" not in raw
+    )
+
+
+def staged_blob(data: JsonObject, raw: JsonObject) -> bool:
+    """Validate a direct tool_media.media[] claim, never a preview or transform."""
+    source = as_object(raw.get("source"))
+    if not valid_filename(source):
+        raise ValueError("invalid_staged_filename")
+    if raw.get("retention") != "blob":
+        # Historical digest observations (including nested sources) own no bytes.
+        uri = as_str(source.get("uri")) or ""
+        if (
+            source.get("retention") == "blob"
+            or uri.startswith("blobs/")
+            or ("uri" in source and raw.get("source_kind") == "inline")
+        ):
+            raise ValueError("inconsistent_staged_retention")
+        return False
+    if count(data.get("version")) != 1 or count(data.get("media_version")) != 1:
+        raise ValueError("unsupported_staged_blob")
+    required = {"media_type", "digest", "size_bytes", "uri"}
+    if not _staged_owner(raw) or source.keys() - {"filename"} != required:
+        raise ValueError("invalid_staged_blob")
+    digest, size = blob_identity(source)
+    if (
+        not _mime(source["media_type"])
+        or raw.get("mime_type") != source["media_type"]
+        or raw.get("sha256") != digest
+        or count(raw.get("size_bytes")) != size
+    ):
+        raise ValueError("inconsistent_staged_blob")
+    return True
 
 
 def _native_source(part: JsonObject, retention: Retention | None) -> MediaSource:
     source = as_object(part.get("source"))
+    if not valid_filename(source):
+        return MediaSource()
     uri = as_str(source.get("uri")) or ""
     sha = _sha(source.get("digest"), urn=True)
     if uri.startswith("data:"):
         kind: SourceKind = "inline"
     elif uri:
         kind = "url" if uri.startswith(("https://", "http://")) else "reference"
+        # Native parts need no fast-agent extension to reference the same sibling blob.
+        if sha and uri == _blob_uri(sha) and retention is None:
+            retention = "blob"
     else:
         kind = "digest_only" if sha else "unknown"
     metadata = MediaSource(
@@ -336,8 +405,21 @@ def _observation_complete(part: MediaPart, owner: GroupOwner) -> bool:
     return bool(part.disposition if owner == "media.generated" else part.action_id)
 
 
-def _observed_group(data: JsonObject, scope: MediaScope, owner: GroupOwner) -> MediaGroup:
-    parts = tuple(_observed_part(item) for item in as_list(data.get("media")))
+def _observed_group(
+    data: JsonObject, scope: MediaScope, owner: GroupOwner, gaps: set[str]
+) -> MediaGroup:
+    observed: list[MediaPart] = []
+    for item in as_list(data.get("media")):
+        part = _observed_part(item)
+        if owner == "tool_media":
+            try:
+                staged_blob(data, as_object(item))
+            except ValueError:
+                # Preserve the occurrence, but neither of two conflicting source claims.
+                gaps.add("v2_staged_blob_invalid")
+                part = replace(part, source=MediaSource())
+        observed.append(part)
+    parts = tuple(observed)
     expected = count(data.get("count"))
     count_matches = expected == len(parts) or (owner == "media.generated" and "count" not in data)
     complete = (
@@ -554,7 +636,7 @@ class _MediaExtensions:
                         group if scope.action_id else replace(group, coverage="partial")
                     )
             case "tool_media" | "media.generated":
-                self.groups.append(_observed_group(data, scope, kind))
+                self.groups.append(_observed_group(data, scope, kind, self.gaps))
             case "media.transform":
                 transforms = _transforms(data) if "transforms" in data else (_transform(data),)
                 self.transforms.append(

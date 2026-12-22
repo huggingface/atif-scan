@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
 import stat
 from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ..data.jsonval import as_list, as_object, as_str, count
-from ..data.loader import MAX_BYTES, read_bytes
+from ..data.loader import MAX_BYTES
+from .media_files import Extraction, open_directory
 from .v2 import decode
-from .v2_media import inline_media
+from .v2_media import blob_identity, fast_agent_data, inline_media, staged_blob, valid_filename
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -21,9 +21,9 @@ if TYPE_CHECKING:
 
     from ..data.jsonval import JsonObject
 
+_MAX_RECORDING = MAX_BYTES
 _MAX_BLOB = 64 * 1024 * 1024
 _NAMESPACE = "ai.fast-agent"
-_DIGEST = re.compile("urn:sha256:([0-9a-f]{64})")
 
 
 @dataclass
@@ -45,10 +45,7 @@ def _parts(values: object) -> Iterator[JsonObject]:
             raise ValueError("ambiguous_source")
 
 
-def _receipt(extension: JsonObject) -> Iterator[JsonObject]:
-    data = as_object(extension.get("data"))
-    if extension.get("namespace") != _NAMESPACE or data.get("kind") != "action.received":
-        return
+def _receipt(data: JsonObject) -> Iterator[JsonObject]:
     version = count(data.get("media_version", 1))
     if count(data.get("version")) != 1 or version != 1:
         raise ValueError("unsupported_receipt")
@@ -61,6 +58,18 @@ def _receipt(extension: JsonObject) -> Iterator[JsonObject]:
         yield part
 
 
+def _extension_parts(data: JsonObject) -> Iterator[JsonObject]:
+    if data.get("kind") == "action.received":
+        yield from _receipt(data)
+    elif data.get("kind") == "tool_media":
+        if "media" in data and not isinstance(data["media"], list):
+            raise ValueError("invalid_staged_media")
+        for item in as_list(data.get("media")):
+            raw = as_object(item)
+            if staged_blob(data, raw):
+                yield raw
+
+
 def _retained(records: list[JsonObject]) -> Iterator[JsonObject]:
     for record in records:
         if record.get("type") == "step":
@@ -69,21 +78,18 @@ def _retained(records: list[JsonObject]) -> Iterator[JsonObject]:
             for action in as_list(step.get("actions")):
                 yield from _parts(as_object(action).get("output"))
         elif record.get("type") == "extension":
-            yield from _receipt(as_object(record.get("extension")))
+            yield from _extension_parts(fast_agent_data(record))
         elif record.get("type") == "session":
             extensions = as_object(as_object(record.get("session")).get("extensions"))
             if count(as_object(extensions.get(_NAMESPACE)).get("media_version", 1)) != 1:
                 raise ValueError("unsupported_media_version")
 
 
-def _check_blob(root: Path, digest: str, size: int) -> None:
+def _check_blob(root: int, digest: str, size: int, buffer: bytearray | None) -> None:
     """Derive every child component from a validated digest, never from the URI."""
-    if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
-        raise ValueError("no_safe_local_reader")
     directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with ExitStack() as stack:
-        parent = os.open(root, directory)
-        stack.callback(os.close, parent)
+        parent = root
         for component in ("blobs", "sha256", digest[:2]):
             parent = os.open(component, directory, dir_fd=parent)
             stack.callback(os.close, parent)
@@ -100,78 +106,104 @@ def _check_blob(root: Path, digest: str, size: int) -> None:
             if not chunk:
                 raise ValueError("short_blob")
             actual.update(chunk)
+            if buffer is not None:
+                buffer.extend(chunk)
             remaining -= len(chunk)
         if os.read(fd, 1) or actual.hexdigest() != digest:
             raise ValueError("blob_mismatch")
 
 
-def _blob_identity(uri: str, source: JsonObject) -> tuple[str, int]:
-    match = _DIGEST.fullmatch(as_str(source.get("digest")) or "")
-    size = count(source.get("size_bytes"))
-    if not match or size is None or size > _MAX_BLOB:
-        raise ValueError("incomplete_blob")
-    digest = match.group().removeprefix("urn:sha256:")
-    if uri != f"blobs/sha256/{digest[:2]}/{digest}":
-        raise ValueError("unsupported_locator")
-    return digest, size
-
-
-def _recording(path: Path) -> list[JsonObject]:
-    if path.is_symlink() or not path.is_file():
-        raise ValueError("not_regular")
-    records, info, gaps = decode(read_bytes(path))
+def _recording(root: int, name: str) -> list[JsonObject]:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(name, flags, dir_fd=root), "rb") as stream:
+        metadata = os.fstat(stream.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+            raise ValueError("not_regular")
+        if metadata.st_size > _MAX_RECORDING:
+            raise ValueError("trace_too_large")
+        data = stream.read(_MAX_RECORDING + 1)
+    if len(data) > _MAX_RECORDING:
+        raise ValueError("trace_too_large")
+    records, info, gaps = decode(data)
     if info.errors or "truncated_tail" in gaps or "replay_uncertain" in gaps:
         raise ValueError("invalid_recording")
     return records
 
 
-def _source(part: JsonObject) -> JsonObject:
+def _source(part: JsonObject) -> tuple[JsonObject, str]:
     source = as_object(part.get("source"))
     metadata = as_object(as_object(part.get("extensions")).get(_NAMESPACE))
     if count(metadata.get("media_version", 1)) != 1:
         raise ValueError("unsupported_media_version")
-    if not as_str(source.get("media_type")):
-        raise ValueError("missing_media_type")
+    mime = as_str(source.get("media_type"))
+    if not mime or not valid_filename(source):
+        raise ValueError("invalid_source_metadata")
     uri = as_str(source.get("uri"))
     retention = "digest_only" if not uri else "inline" if uri.startswith("data:") else "blob"
     if metadata.get("retention", retention) != retention:
         raise ValueError("inconsistent_retention")
-    return source
+    return source, mime
 
 
 def _verify_blob_once(
-    root: Path, uri: str, source: JsonObject, verified: dict[str, int], remaining: int
+    root: int,
+    source: JsonObject,
+    mime: str,
+    verified: dict[str, int],
+    remaining: int,
+    extraction: Extraction | None,
 ) -> int:
     """Charge the verification budget only for bytes not checked already."""
-    digest, size = _blob_identity(uri, source)
+    digest, size = blob_identity(source)
+    buffer = extraction.reserve(digest, mime, size) if extraction else None
     if digest in verified:
         if verified[digest] != size:
             raise ValueError("conflicting_size")
         return 0
-    if size > remaining:
+    if size > min(remaining, _MAX_BLOB):
         raise ValueError("blob_budget")
-    _check_blob(root, digest, size)
+    _check_blob(root, digest, size, buffer)
     verified[digest] = size
     return size
 
 
-def verify_media(path: Path) -> Verification:
-    """Check consolidated occurrences (replaying journals), bounded by the scanner byte cap."""
-    records = _recording(path)
+def _verify_inline(part: JsonObject, extraction: Extraction | None) -> None:
+    media = inline_media(part)
+    if media is None:
+        raise ValueError("invalid_inline")
+    if extraction:
+        buffer = extraction.reserve(media.digest, media.mime, len(media.data))
+        if buffer is not None:
+            buffer.extend(media.data)
+
+
+def _verify(root: int, records: list[JsonObject], extraction: Extraction | None) -> Verification:
     totals = Verification()
     verified: dict[str, int] = {}
     remaining = MAX_BYTES
     for part in _retained(records):
-        source = _source(part)
+        source, mime = _source(part)
         uri = as_str(source.get("uri"))
         if not uri:
             totals.unavailable += 1
         elif uri.startswith("data:"):
-            if inline_media(part) is None:
-                raise ValueError("invalid_inline")
+            _verify_inline(part, extraction)
             totals.inline += 1
         else:
-            remaining -= _verify_blob_once(path.parent, uri, source, verified, remaining)
+            remaining -= _verify_blob_once(root, source, mime, verified, remaining, extraction)
             totals.blobs += 1
     totals.unique_blobs = len(verified)
+    return totals
+
+
+def verify_media(path: Path, *, extract: Path | None = None) -> Verification:
+    """Verify local v2 payloads before optionally writing a fresh private directory."""
+    extraction = Extraction(MAX_BYTES) if extract is not None else None
+    root = open_directory(path.parent)
+    try:
+        totals = _verify(root, _recording(root, path.name), extraction)
+    finally:
+        os.close(root)
+    if extraction and extract is not None and not totals.unavailable:
+        extraction.publish(extract)
     return totals
