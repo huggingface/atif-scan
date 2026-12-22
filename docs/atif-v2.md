@@ -20,6 +20,58 @@ Plain files win over `.gz` in the same v2 format. Use `--pattern '*.atif-e.jsonl
 to check journals separately. Selecting one file does not verify its siblings.
 Pass a file directly if the directory contains multiple unrelated runs.
 
+## Checking conformance
+
+To check the wire format alone, use the official SDK. `--strict` fails on
+warnings as well as errors. Keep its JSON private: it can include paths and
+diagnostic messages.
+
+```bash
+uv run atif validate --strict --json examples/synthetic-v2.atif-e.jsonl
+```
+
+To test the scanner's interpretation, point pytest at a local copy of the
+[upstream synthetic cases](https://github.com/harbor-framework/atif/tree/8fae085020bd737a3fc712cfbcae032cb8433c49/conformance/v2):
+
+```bash
+ATIF_SCAN_CONFORMANCE=/path/to/atif/conformance/v2 uv run pytest -q tests/test_v2_conformance.py
+```
+
+This opt-in test reads fixtures offline. It checks valid and invalid inputs,
+compares projected steps and usage against consolidation, hydration and reader
+examples, and checks out-of-order receipt pairing. It tests the scanner's strict
+2.0 reader, not v1 migration or full SDK conformance. A valid journal can still
+be unfinished or lack fields required in the consolidated document.
+
+## Media verification
+
+Normal scans keep media references as evidence, without following them.
+`inputs[].atif_v2.media` reports counts, not paths, digests or payloads.
+Occurrences are native parts and nested receipts, excluding copied context;
+staging is separate. Provider reports count **attempts**, including retries,
+not unique images or successful deliveries. Missing reports do not prove
+unchanged input. In Python, `Trace.v2_media` separates `groups`, `transforms`,
+`attempts` and `gaps`; declared hashes are not verified media IDs. A recorded
+attachment digest, saved-image descriptor or display-only preview does not
+establish that bytes were sent or that a transcript is available.
+
+```bash
+atif-scan verify-media run.atif.jsonl
+atif-scan verify-media run.atif-e.jsonl
+```
+
+This separate command checks a **local** v2 recording, replaying a journal
+first. It checks legacy inline data and exact sibling
+`blobs/sha256/<first-two-hex-digits>/<sha256>` files against recorded sizes and
+digests. It never fetches URLs, walks the directory, scans arbitrary extension
+fields or calls a model. It requires safe no-follow file access for blobs,
+rejects links, and limits blobs to 64 MiB each and 256 MiB distinct in total.
+The JSON result counts `inline`, `blobs`, `unique_blobs` and `unavailable`.
+Exit 2 means the recording or a payload could not be verified, including a
+digest-only native part. Staging-only descriptors are not retained payloads.
+This checks media integrity, not authorship, completeness of capture or
+privacy. It does not change the normal scan or its transcript cache.
+
 ## What the scanner checks
 
 The reader validates the wire data, consolidates journals with `atif`, then validates

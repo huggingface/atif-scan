@@ -7,31 +7,12 @@ from typing import TYPE_CHECKING
 
 from atif_scan.data.content import content
 from atif_scan.data.jsonval import as_list, as_object, as_str, compact_json
-from atif_scan.data.media import block_media
 from atif_scan.data.model import Content
+
+from .v2_media import inline_media
 
 if TYPE_CHECKING:
     from atif_scan.data.jsonval import JsonObject
-    from atif_scan.data.media import Media
-
-
-def inline_media(part: JsonObject) -> Media | None:
-    """Supported inline payload only: never open a locator or trust a claimed digest."""
-    kind = as_str(part.get("type"))
-    if kind not in ("image", "audio", "video"):
-        return None
-    source = as_object(part.get("source"))
-    found = block_media({"source": {"path": source.get("uri")}})
-    mime = (as_str(source.get("media_type")) or "").lower()
-    digest = as_str(source.get("digest"))
-    if (
-        not found
-        or not mime.startswith(f"{kind}/")
-        or found[0].mime != mime
-        or (digest and digest != f"urn:sha256:{found[0].digest}")
-    ):
-        return None
-    return found[0]
 
 
 def _part(part: JsonObject) -> Content:

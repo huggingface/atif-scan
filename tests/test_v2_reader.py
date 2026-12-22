@@ -166,6 +166,28 @@ def test_canonical_write_compares_target_but_not_synthesized_diff(arguments, pat
     assert trace.projection_gaps == (() if expected == Status.NO_MATCH else (_INPUT_GAP,))
 
 
+@pytest.mark.parametrize(
+    ("name", "arguments", "gap"),
+    [
+        ("Grep", {"pattern": "needle"}, False),
+        ("grep", {"pattern": "needle", "path": "/demo"}, False),
+        ("Grep", {"pattern": "other"}, True),
+        ("Grep", {"pattern": "needle", "query": "other"}, True),
+        ("Grep", {"pattern": "other", "query": "needle"}, True),
+        ("Grep", {"description": "needle"}, True),
+        ("unknown_search", {"pattern": "needle"}, True),
+    ],
+)
+def test_canonical_file_search_recognizes_literal_grep_pattern(name, arguments, gap):
+    wire = _overlay_wire(name, arguments, "file_search", {"query": "needle"})
+    trace = load_bytes(wire)
+    assert trace.v2 and not trace.v2.errors and not trace.v2.warnings
+    _, call = next(trace.agent_calls())
+    assert call.arguments == arguments
+    assert call.arguments_incomplete is gap
+    assert trace.projection_gaps == ((_INPUT_GAP,) if gap else ())
+
+
 def test_canonical_conflict_only_limits_checks_reading_the_affected_input():
     wire = _overlay_wire("Bash", {"command": "pwd"}, "shell_command", {"command": _REWARD_WRITE})
     results = _checks(wire)
