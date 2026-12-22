@@ -31,6 +31,7 @@ from ..evidence.highlights import answer_moments, finding_moments
 from ..evidence.history import history_counts
 from ..output.bundle import write_review
 from ..output.document import assemble, document, report
+from ..output.media import media_counts
 from ..review.answers import Answers
 from ..sources.harbor.runs import submission_near
 from ..sources.inputs import (
@@ -133,6 +134,7 @@ def scanned_item(
             "errors": list(info.errors),
             "warnings": list(info.warnings),
             "gaps": list(trace.projection_gaps),
+            **({"media": media_counts(trace.v2_media)} if trace.v2_media else {}),
         }
     return scanned
 

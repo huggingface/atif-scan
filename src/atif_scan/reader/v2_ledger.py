@@ -7,13 +7,14 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
-from atif_scan.data.jsonval import as_object, as_str, compact_json, is_object
+from atif_scan.data.jsonval import as_object, as_str, compact_json, count, is_object
 from atif_scan.data.loader import timestamp
 from atif_scan.data.model import Content, Observation
 from atif_scan.data.tools import PYTHON_PROGRAM_TOOLS, computed_fields, program_calls
 
 from .v2_actions import receipt, runtime_call, safe_tool_name
 from .v2_content import has_gap, output_content
+from .v2_media import extension_scope, fast_agent_data, supported_media_version
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -25,7 +26,6 @@ if TYPE_CHECKING:
 
 _ACTION_KINDS = ("action.dispatched", "action.received", "action.interrupted")
 _SNAPSHOT_KINDS = ("tool_observation", "synthetic_final")
-_NAMESPACE = "ai.fast-agent"
 Key = tuple[str, str]
 
 
@@ -60,12 +60,10 @@ class _Entry:
         return self.records.get("action.interrupted")
 
 
-def _extension(record: JsonObject) -> JsonObject:
-    if record.get("type") == "extension":
-        ext = as_object(record.get("extension"))
-        if ext.get("namespace") == _NAMESPACE:
-            return as_object(ext.get("data"))
-    return {}
+def _supported(data: JsonObject, kind: str) -> bool:
+    return count(data.get("version")) == 1 and (
+        kind != "action.received" or supported_media_version(data)
+    )
 
 
 def _ledger(
@@ -74,14 +72,14 @@ def _ledger(
     entries: dict[Key, _Entry] = {}
     snapshots: list[tuple[str, JsonObject]] = []
     for record in records:
-        data = _extension(record)
+        data = fast_agent_data(record)
         kind = as_str(data.get("kind")) or ""
         if kind in ("tool_media", "tool_loop_error", "interrupted_tool_repair"):
             gaps.add("v2_fast_agent_observation_incomplete")
         if kind not in (*_ACTION_KINDS, *_SNAPSHOT_KINDS):
             continue
-        tid = _scope(record, data, sessions)
-        if not tid or type(data.get("version")) is not int or data["version"] != 1:
+        tid = extension_scope(record, data, sessions)
+        if not tid or not _supported(data, kind):
             gaps.add("v2_fast_agent_extension_unresolved")
         elif kind in _SNAPSHOT_KINDS:
             snapshots.append((tid, data))
@@ -90,20 +88,6 @@ def _ledger(
         else:
             gaps.add("v2_fast_agent_extension_unresolved")
     return entries, snapshots
-
-
-def _scope(
-    record: JsonObject,
-    data: JsonObject,
-    sessions: dict[str, str | None],
-) -> str | None:
-    outer_tid = as_str(record.get("trajectory_id"))
-    inner_tid = as_str(data.get("trajectory_id"))
-    tid = outer_tid or inner_tid
-    if not tid or tid not in sessions or (outer_tid and inner_tid and outer_tid != inner_tid):
-        return None
-    session_ids = {sessions[tid], as_str(record.get("session_id")), as_str(data.get("session_id"))}
-    return tid if len(session_ids - {None}) <= 1 else None
 
 
 def _native_index(rows: list[Row]) -> dict[Key, tuple[Row, int] | None]:

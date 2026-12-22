@@ -89,6 +89,12 @@ When a trial contains both and `trajectory.json`, the default scan counts it onc
 An unfinished journal is partial, not a clean result. See [v2 integrity and hack hunts](docs/atif-v2.md)
 for the offline workflow, coverage limits and read-only MCP server.
 
+Normal scans never open sibling media. To check a local recording's retained
+bytes without sending them anywhere, use `atif-scan verify-media run.atif.jsonl`.
+Add `--extract DIR` to save verified inline and blob payloads by digest in a
+new private directory. Treat these files as untrusted and keep them out of Git.
+See [media verification](docs/atif-v2.md#media-verification).
+
 ### Compare two recordings
 
 ```bash

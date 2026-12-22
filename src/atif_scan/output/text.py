@@ -145,6 +145,11 @@ def v2_line(item: Doc) -> str:
     if not info:
         return ""
     parts = [f"ATIF v2 {info['document_type']}"]
+    if (m := info.get("media")) and (m["occurrences"] or m["staged"] or m["provider_reports"]):
+        parts.append(
+            f"media: {m['occurrences']} recorded, {m['staged']} staged, "
+            f"{m['blob_references']} blob references, {m['provider_reports']} provider reports"
+        )
     for key, label in (
         ("errors", "SDK errors"),
         ("warnings", "SDK warnings"),

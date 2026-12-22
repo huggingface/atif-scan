@@ -16,6 +16,7 @@ from atif_scan.data.usage import COMPACTED, model_label
 from .v2_actions import native_actions
 from .v2_content import has_gap, step_content
 from .v2_ledger import Row, apply_extensions, finish
+from .v2_media import project_media
 from .v2_usage import apply_usage
 
 if TYPE_CHECKING:
@@ -172,7 +173,8 @@ def project(records: list[JsonObject], *, rollups_derived: bool = False) -> Trac
     step_records = [record for record in records if record.get("type") == "step"]
     rows = [_step(record, index, gaps) for index, record in enumerate(step_records)]
     _system_instructions(rows, records, gaps)
-    apply_extensions(rows, records, _sessions(records, rows), gaps)
+    sessions = _sessions(records, rows)
+    apply_extensions(rows, records, sessions, gaps)
     steps = tuple(finish(row) for row in rows)
     meta = next(
         (as_object(record.get("meta")) for record in records if record.get("type") == "meta"), {}
@@ -184,5 +186,6 @@ def project(records: list[JsonObject], *, rollups_derived: bool = False) -> Trac
         compacted=_compacted(steps),
         context_compactions=compactions,
         projection_gaps=tuple(sorted(gaps)),
+        v2_media=project_media(records, step_records, sessions),
     )
     return apply_usage(trace, records, rollups_derived=rollups_derived)

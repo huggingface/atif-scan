@@ -213,11 +213,19 @@ def _incomplete_arguments(action: JsonObject, args: JsonObject | None) -> bool:
     return exporter.get("version") == 1 and any(value == "[redacted]" for _, value in leaves(args))
 
 
-def _target_is_covered(value: str, key: str, raw: JsonObject, fields: tuple[Field, ...]) -> bool:
+def _target_is_covered(
+    value: str, key: str, raw: JsonObject, fields: tuple[Field, ...], name: object
+) -> bool:
     # A conflicting literal at the direct key cannot be hidden by a matching alias.
     direct = as_str(raw.get(key))
     if direct is not None and direct != value:
         return False
+    if key == "query" and name in ("Grep", "grep") and "pattern" in raw:
+        # ATIF file_search.query is Grep's literal pattern. Keep its payload
+        # classification; unrelated payloads cannot establish agreement.
+        if raw["pattern"] != value or raw.get("query", value) != value:
+            return False
+        key = "pattern"
     channel, text = classify(key, value)
     return any(c == channel and f.understood and f.text == text for c, f in fields)
 
@@ -254,7 +262,7 @@ def _unresolved_target(action: JsonObject, fields: tuple[Field, ...]) -> Channel
     if not is_object(raw) or value is None:
         return None
     placeholder = kind == "shell_command" and _empty_terminal_overlay(action, raw, value)
-    covered = placeholder or _target_is_covered(value, argument, raw, fields)
+    covered = placeholder or _target_is_covered(value, argument, raw, fields, action.get("name"))
     return None if covered else channel
 
 

@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
     from datetime import datetime
 
+    from .v2_media import V2Media
     from .web_activity import WebActivity
     from .web_inputs import WebInput
 
@@ -429,6 +430,8 @@ class Trace:
     v2_usage: V2Usage | None = None
     # Fixed reason codes for missing/unreliable evidence at the format boundary.
     projection_gaps: tuple[str, ...] = ()
+    # Private v2 media metadata, never a source of payloads or report fields.
+    v2_media: V2Media | None = field(default=None, repr=False)
 
     @cached_property
     def totals_match_last_call(self) -> bool:
