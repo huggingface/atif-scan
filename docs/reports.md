@@ -52,6 +52,14 @@ non-context check has incomplete coverage, including telemetry. Individual statu
 scores, review thresholds and exit codes are unchanged. “Behavioural coverage complete”
 means checks covered the recorded behaviour, not that there were no findings.
 
+`inputs[].atif_v2.canonical_actions` measures recording coverage, not success
+or detector coverage. `calls` includes model tool requests (even rejections)
+and recorded nested calls, not copied history or static candidates.
+`mapped` counts calls with a recognized operation label. `by_type` and
+`nested_by_type` give fixed-label counts for all mapped calls and the nested
+subset. A `multi` patch counts once. No commands, paths, server names, or
+custom type strings are exported. A missing label is not an evidence gap by itself.
+
 ### Python tool calling (PTC)
 
 Detail headings show PTC usage independently of the check lists, for example:

@@ -159,6 +159,9 @@ class ToolCall:
     # A raw preview can be comparable even when the full arguments are unavailable.
     argument_evidence: Literal["recorded", "partial", "inferred"] = "recorded"
 
+    # Fixed ATIF operation label only; not proof of execution or detector coverage.
+    canonical_type: str | None = None
+
     @property
     def arguments_incomplete(self) -> bool:
         return self.argument_evidence != "recorded"

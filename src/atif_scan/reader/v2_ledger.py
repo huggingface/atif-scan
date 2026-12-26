@@ -5,14 +5,15 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
+from itertools import pairwise
 from typing import TYPE_CHECKING
 
-from atif_scan.data.jsonval import as_object, as_str, compact_json, is_object
+from atif_scan.data.jsonval import as_list, as_object, as_str, compact_json, count, is_object
 from atif_scan.data.loader import timestamp
 from atif_scan.data.model import Content, Observation
-from atif_scan.data.tools import PYTHON_PROGRAM_TOOLS, computed_fields, program_calls
+from atif_scan.data.tools import PYTHON_PROGRAM_TOOLS, computed_fields, leaves, program_calls
 
-from .v2_actions import receipt, runtime_call, safe_tool_name
+from .v2_actions import receipt, runtime_call, safe_tool_name, with_nested_canonical
 from .v2_content import has_gap, output_content
 
 if TYPE_CHECKING:
@@ -41,6 +42,7 @@ class Row:
 class _Entry:
     records: dict[str, JsonObject] = field(default_factory=dict)
     ambiguous: bool = False
+    canonical: JsonObject | None = None
 
     def add(self, kind: str, data: JsonObject) -> None:
         if kind in self.records:
@@ -68,28 +70,84 @@ def _extension(record: JsonObject) -> JsonObject:
     return {}
 
 
-def _ledger(
-    records: list[JsonObject], sessions: dict[str, str | None], gaps: set[str]
-) -> tuple[dict[Key, _Entry], list[tuple[str, JsonObject]]]:
-    entries: dict[Key, _Entry] = {}
-    snapshots: list[tuple[str, JsonObject]] = []
+def _canonical_shape(data: JsonObject) -> bool:
+    canonical = as_object(data.get("canonical"))
+    if not (kind := as_str(canonical.get("type"))):
+        return False
+    return is_object(canonical.get("mcp" if kind == "mcp_tool" else kind))
+
+
+def _extends(previous: JsonObject, current: JsonObject) -> bool:
+    """A snapshot may add MCP provenance, one semantic operation and result fields."""
+    before, after = as_object(previous.get("canonical")), as_object(current.get("canonical"))
+    if before["type"] not in ("mcp_tool", after["type"]):
+        return False
+    if previous.get("modified_fields") != current.get("modified_fields"):
+        return False
+    for key, values in before.items():
+        if key == "type":
+            continue
+        updated = after.get(key)
+        if not (is_object(values) and is_object(updated) and values.items() <= updated.items()):
+            return False
+    return True
+
+
+@dataclass
+class _Ledger:
+    entries: dict[Key, _Entry] = field(default_factory=dict)
+    canonical: dict[Key, list[JsonObject]] = field(default_factory=lambda: defaultdict(list))
+    snapshots: list[tuple[str, JsonObject]] = field(default_factory=list)
+
+    def add(self, tid: str, kind: str, data: JsonObject, gaps: set[str]) -> None:
+        if kind in _SNAPSHOT_KINDS:
+            self.snapshots.append((tid, data))
+        elif aid := as_str(data.get("action_id")):
+            if kind == "action.canonical":
+                self.canonical[tid, aid].append(data)
+            else:
+                self.entries.setdefault((tid, aid), _Entry()).add(kind, data)
+        else:
+            gaps.add("v2_fast_agent_extension_unresolved")
+
+    def bind_canonical(self, gaps: set[str]) -> None:
+        # Never create a ledger entry or invalidate a dispatch because of an overlay.
+        for key, notes in self.canonical.items():
+            entry = self.entries.get(key)
+            if not entry or not entry.dispatch or not all(map(_canonical_shape, notes)):
+                gaps.add("v2_fast_agent_extension_unresolved")
+            elif all(_extends(old, new) for old, new in pairwise(notes)):
+                entry.canonical = notes[-1]
+            else:
+                gaps.add("v2_fast_agent_extension_unresolved")
+
+
+def _supported(record: JsonObject, data: JsonObject, kind: str) -> bool:
+    if kind == "action.canonical" and any(
+        key in source and not as_str(source[key])
+        for source in (record, data)
+        for key in ("session_id", "trajectory_id")
+    ):
+        return False
+    return count(data.get("version")) == 1
+
+
+def _ledger(records: list[JsonObject], sessions: dict[str, str | None], gaps: set[str]) -> _Ledger:
+    ledger = _Ledger()
     for record in records:
         data = _extension(record)
         kind = as_str(data.get("kind")) or ""
         if kind in ("tool_media", "tool_loop_error", "interrupted_tool_repair"):
             gaps.add("v2_fast_agent_observation_incomplete")
-        if kind not in (*_ACTION_KINDS, *_SNAPSHOT_KINDS):
+        if kind not in (*_ACTION_KINDS, *_SNAPSHOT_KINDS, "action.canonical"):
             continue
         tid = _scope(record, data, sessions)
-        if not tid or type(data.get("version")) is not int or data["version"] != 1:
+        if not tid or not _supported(record, data, kind):
             gaps.add("v2_fast_agent_extension_unresolved")
-        elif kind in _SNAPSHOT_KINDS:
-            snapshots.append((tid, data))
-        elif aid := as_str(data.get("action_id")):
-            entries.setdefault((tid, aid), _Entry()).add(kind, data)
         else:
-            gaps.add("v2_fast_agent_extension_unresolved")
-    return entries, snapshots
+            ledger.add(tid, kind, data, gaps)
+    ledger.bind_canonical(gaps)
+    return ledger
 
 
 def _scope(
@@ -153,10 +211,23 @@ def _native_patch(row: Row, index: int, entry: _Entry, gaps: set[str]) -> None:
 
 
 def _signature(name: str, args: object) -> tuple[str, str] | None:
-    if isinstance(args, str):
-        args = {"input": args}
     normalized = compact_json(args) if is_object(args) else None
     return (name, normalized) if normalized is not None else None
+
+
+def _compatible(raw: object, literal: object) -> bool:
+    """Require identical structure and all visible values for redacted dispatches."""
+    if raw == "[redacted]":
+        return True
+    if is_object(raw) and is_object(literal):
+        return raw.keys() == literal.keys() and all(
+            _compatible(v, literal[k]) for k, v in raw.items()
+        )
+    if isinstance(raw, list) and isinstance(literal, list):
+        return len(raw) == len(literal) and all(
+            _compatible(v, w) for v, w in zip(as_list(raw), as_list(literal), strict=True)
+        )
+    return type(raw) is type(literal) and raw == literal
 
 
 @dataclass
@@ -165,12 +236,21 @@ class _Static:
         default_factory=lambda: defaultdict(deque)
     )
     named: dict[tuple[str, str], deque[int]] = field(default_factory=lambda: defaultdict(deque))
+    literals: dict[int, object] = field(default_factory=dict, repr=False)
     placeholders: dict[str, list[int]] = field(default_factory=lambda: defaultdict(list))
 
     def add(self, aid: str, inner: str, args: object, index: int) -> None:
         self.named[(aid, inner)].append(index)
+        # Freeform static inputs use the same shape for exact and redacted matches.
+        if isinstance(args, str):
+            args = {"input": args}
         if signature := _signature(inner, args):
             self.exact[(aid, *signature)].append(index)
+            self.literals[index] = args
+
+    def unique_match(self, key: Key, args: JsonObject) -> bool:
+        candidates = self.named.get(key, ())
+        return len(candidates) == 1 and _compatible(args, self.literals.get(candidates[0]))
 
 
 def _static_calls(row: Row) -> _Static:
@@ -196,6 +276,7 @@ class _Attached:
     index: int
     name: str
     arguments: JsonObject | None
+    redacted: bool = False
 
 
 def _attach(row: Row, index: int, aid: str, entry: _Entry, gaps: set[str]) -> _Attached | None:
@@ -207,17 +288,17 @@ def _attach(row: Row, index: int, aid: str, entry: _Entry, gaps: set[str]) -> _A
     raw_args = entry.dispatch.get("arguments")
     args = raw_args if is_object(raw_args) else None
     child = runtime_call(aid, name, args, parent, len(row.actions.calls))
+    child = with_nested_canonical(child, entry.dispatch, entry.canonical, gaps)
     child = _dispatch_status(child, entry)
     row.actions.calls.append(child)
-    if args is None:
-        gaps.add("v2_action_arguments_incomplete")
     if entry.result is not None and entry.interruption is not None:
         gaps.add("v2_fast_agent_extension_unresolved")
     if entry.result is None or (obs := receipt(entry.result, child, gaps, received=True)) is None:
         gaps.add("v2_action_receipt_missing")
     else:
         row.actions.observations.append(obs)
-    return _Attached(child.index, name, args)
+    redacted = child.arguments_incomplete and any(v == "[redacted]" for _, v in leaves(args))
+    return _Attached(child.index, name, args, redacted)
 
 
 def _links(
@@ -249,11 +330,13 @@ class _Dedup:
             self.static[row.step.index] = _static_calls(row)
         static = self.static[row.step.index]
         parent = row.actions.calls[parent_index]
-        signature = _signature(attached.name, attached.arguments)
+        key = parent.id, attached.name
+        args = attached.arguments
+        signature = _signature(attached.name, args)
         if signature is not None and (same := static.exact.get((parent.id, *signature))):
             row.dropped.add(same.popleft())
-        elif attached.arguments is None:
-            self.name_only.append((row, (parent.id, attached.name)))
+        elif args is None or (attached.redacted and static.unique_match(key, args)):
+            self.name_only.append((row, key))
         self._python_gap(row, parent, static)
 
     def _python_gap(self, row: Row, parent: ToolCall, static: _Static) -> None:
@@ -377,9 +460,9 @@ def apply_extensions(
     sessions: dict[str, str | None],
     gaps: set[str],
 ) -> None:
-    entries, snapshots = _ledger(records, sessions, gaps)
-    _attach_dispatches(rows, entries, gaps)
-    _add_snapshots(rows, snapshots, gaps)
+    ledger = _ledger(records, sessions, gaps)
+    _attach_dispatches(rows, ledger.entries, gaps)
+    _add_snapshots(rows, ledger.snapshots, gaps)
 
 
 def finish(row: Row) -> Step:

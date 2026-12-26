@@ -145,6 +145,8 @@ def v2_line(item: Doc) -> str:
     if not info:
         return ""
     parts = [f"ATIF v2 {info['document_type']}"]
+    if (actions := info.get("canonical_actions")) and actions["calls"]:
+        parts.append(f"canonical actions: {actions['mapped']}/{actions['calls']}")
     for key, label in (
         ("errors", "SDK errors"),
         ("warnings", "SDK warnings"),

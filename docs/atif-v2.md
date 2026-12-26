@@ -46,6 +46,11 @@ record, you can still inspect the prefix.
   The SDK 2.0.0 normalizer emits an empty command for Terminus 2 `bash_command`
   calls with `keystrokes`. When the raw keystrokes are present and there is no
   competing command, that placeholder is not a conflict.
+  For fast-agent, the reader also recognizes shell options on a separate first
+  line and whitespace trimmed from a read path, when the resulting target
+  matches exactly. For `apply_patch`, write, move, delete and multi-operation targets
+  are compared against the ordered raw headers, including paired moves and repeats.
+  These comparisons do not rewrite the recorded input.
   Derived fields such as a synthesized file diff need not
   match the raw call literally. A rewrite whose equivalence cannot be established
   (such as a path relative to an unknown working directory) stays unresolved.
@@ -59,6 +64,10 @@ record, you can still inspect the prefix.
   with a linked runtime dispatch, inferred `store` and `load` state helpers
   stay inspectable but do not add to the tool-call count. Recorded calls with
   those names still count, as do other unmatched candidate tools.
+  An `action.canonical` snapshot describes a dispatch with the same scoped ID.
+  Updates do not create calls or receipts. Redacted arguments remain partial;
+  a matching static candidate is still inspectable, not a second execution.
+  [Report counts](reports.md) distinguish mapped operations from raw evidence.
 - [Usage accounting](usage-accounting.md) distinguishes reported cost from estimates.
   `integrity.cost_missing` means positive token totals lack reported cost in ATIF,
   even if a separate run record has a price.

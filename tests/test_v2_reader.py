@@ -79,7 +79,8 @@ def test_valid_document_with_missing_action_evidence_is_not_a_validation_hit(
     wire = item["atif_v2"]
     assert not wire["errors"] and not wire["warnings"]
     assert wire["gaps"] == [f"v2_action_{missing}_incomplete"]
-    assert v2_line(item) == f"ATIF v2 trajectories · evidence gaps: v2_action_{missing}_incomplete"
+    assert "canonical actions: 0/1" in v2_line(item)
+    assert f"evidence gaps: v2_action_{missing}_incomplete" in v2_line(item)
     assert not item["partial"]
     results = {a["id"]: a for a in item["assessments"]}
     check = results["integrity.v2_validation"]

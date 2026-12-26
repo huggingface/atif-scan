@@ -11,17 +11,20 @@ from atif_scan.data.jsonval import as_list, as_object, as_str, is_object
 from atif_scan.data.loader import freeze_object, parse_calls
 from atif_scan.data.model import Channel, Content, Observation, ToolCall
 from atif_scan.data.tools import (
+    PATCH_PATHS,
     call_fields,
     classify,
     computed_fields,
     leaves,
     normalize_tool,
     program_tool,
+    raw_input,
 )
 from atif_scan.data.web_activity import activity
 from atif_scan.data.web_inputs import parse_web_input
 
 from .v2_content import has_gap, output_content
+from .v2_equivalence import equivalent_target
 
 if TYPE_CHECKING:
     from atif_scan.data.jsonval import JsonObject
@@ -41,6 +44,48 @@ _CANONICAL = {
     "file_list": ("list_directory", "directory", ()),
     "web_fetch": ("web_fetch", "url", ("method",)),
 }
+
+
+# The SDK permits extension strings in type. Never export an arbitrary label.
+_OPERATION_TYPES = frozenset(
+    [
+        "multi",
+        "subagent",
+        "message_send",
+        "message_read",
+        "elicitation",
+        "timer",
+        "task_status",
+        "task_list",
+        "task_stop",
+        "shell_command",
+        "shell_send_input",
+        "script_exec",
+        "file_read",
+        "file_write",
+        "file_search",
+        "file_list",
+        "file_move",
+        "file_delete",
+        "search",
+        "web_fetch",
+        "skill_activate",
+        "skill_reference",
+        "skill_script",
+        "generate_media",
+        "mcp_tool",
+        "resource_discovery",
+    ]
+)
+
+
+def _operation(action: JsonObject) -> str | None:
+    canonical = as_object(action.get("canonical"))
+    kind = as_str(canonical.get("type"))
+    if not kind or kind not in _OPERATION_TYPES or _target_modified(action, "canonical", "type"):
+        return None
+    key = "mcp" if kind == "mcp_tool" else kind
+    return kind if is_object(canonical.get(key)) else None
 
 
 def _argument_key(kind: str, key: str) -> str:
@@ -210,7 +255,11 @@ def _incomplete_arguments(action: JsonObject, args: JsonObject | None) -> bool:
     if args is None or _modified(action, "arguments"):
         return True
     exporter = as_object(as_object(action.get("extensions")).get("ai.fast-agent"))
-    return exporter.get("version") == 1 and any(value == "[redacted]" for _, value in leaves(args))
+    return exporter.get("version") == 1 and _redacted(args)
+
+
+def _redacted(args: JsonObject) -> bool:
+    return any(value == "[redacted]" for _, value in leaves(args))
 
 
 def _target_is_covered(value: str, key: str, raw: JsonObject, fields: tuple[Field, ...]) -> bool:
@@ -238,9 +287,58 @@ def _empty_terminal_overlay(action: JsonObject, raw: JsonObject, value: str) -> 
     )
 
 
+def _patch_headers(text: str) -> list[tuple[str, ...]]:
+    """Read the same raw headers as the field extractor, retaining move pairs."""
+    operations: list[tuple[str, ...]] = []
+    update = False
+    for match in PATCH_PATHS.finditer(text):
+        header, path = match.group(), match[1].rstrip()
+        if header.startswith("*** Move to:"):
+            if not update:
+                return []
+            operations[-1] = ("file_move", operations[-1][1], path)
+        else:
+            kind = "file_delete" if header.startswith("*** Delete File:") else "file_write"
+            operations.append((kind, path))
+        update = header.startswith("*** Update File:")
+    return operations
+
+
+def _patch_targets_match(action: JsonObject, fields: tuple[Field, ...]) -> bool:
+    canonical = as_object(action.get("canonical"))
+    actions = (
+        as_list(as_object(canonical.get("multi")).get("actions"))
+        if canonical.get("type") == "multi"
+        else [canonical]
+    )
+    targets: list[tuple[str, ...]] = []
+    for item in actions:
+        operation = as_object(item)
+        kind = as_str(operation.get("type"))
+        if kind not in ("file_move", "file_write", "file_delete"):
+            return False
+        detail = as_object(operation.get(kind))
+        keys = ("source", "destination") if kind == "file_move" else ("path",)
+        targets.append((kind, *(as_str(detail.get(key)) or "" for key in keys)))
+    paths = [f.text for channel, f in fields if channel == Channel.PATH and f.understood]
+    return (
+        bool(targets)
+        and not _modified(action, "canonical")
+        and paths == [path for _, *names in targets for path in names]
+        and targets == _patch_headers(raw_input(action.get("arguments")) or "")
+    )
+
+
 def _unresolved_target(action: JsonObject, fields: tuple[Field, ...]) -> Channel | None:
     canonical = as_object(action.get("canonical"))
     kind = as_str(canonical.get("type")) or ""
+    if action.get("name") == "apply_patch" and kind in (
+        "multi",
+        "file_move",
+        "file_delete",
+        "file_write",
+    ):
+        return None if _patch_targets_match(action, fields) else Channel.PATH
     entry = _CANONICAL.get(kind)
     if entry is None:
         return None
@@ -251,10 +349,14 @@ def _unresolved_target(action: JsonObject, fields: tuple[Field, ...]) -> Channel
         return channel
     raw = action.get("arguments")
     value = as_str(as_object(canonical.get(kind)).get(key))
-    if not is_object(raw) or value is None:
-        return None
-    placeholder = kind == "shell_command" and _empty_terminal_overlay(action, raw, value)
-    covered = placeholder or _target_is_covered(value, argument, raw, fields)
+    if is_object(raw) and value is not None:
+        covered = (
+            (kind == "shell_command" and _empty_terminal_overlay(action, raw, value))
+            or _target_is_covered(value, argument, raw, fields)
+            or equivalent_target(action, raw, kind, value)
+        )
+    else:
+        covered = True  # No comparable raw target; argument coverage is checked separately.
     return None if covered else channel
 
 
@@ -298,8 +400,44 @@ def _native_call(
         tool=tool,
         fields=fields,
         status=_status(action),
+        canonical_type=_operation(action),
         exact_result=True,
         argument_evidence=evidence,
+    )
+
+
+def with_nested_canonical(
+    call: ToolCall, dispatch: JsonObject, snapshot: JsonObject | None, gaps: set[str]
+) -> ToolCall:
+    """Check a scoped observation without inventing authored inputs or a result."""
+    args = dispatch.get("arguments")
+    fields = call.fields
+    incomplete = not is_object(args) or _modified(dispatch, "arguments") or _redacted(args)
+    if incomplete:
+        gaps.add("v2_action_arguments_incomplete")
+        if is_object(args):
+            fields = (*fields, *computed_fields(call.tool))
+    action = snapshot or {}
+    # The ledger already checked the namespace and version of this dispatch.
+    raw = {
+        **action,
+        "name": dispatch.get("name"),
+        "arguments": args,
+        "extensions": {"ai.fast-agent": {"version": dispatch.get("version")}},
+        "modified_fields": {
+            **as_object(dispatch.get("modified_fields")),
+            **as_object(action.get("modified_fields")),
+        },
+    }
+    unresolved = _unresolved_target(raw, fields)
+    if unresolved is not None:
+        gaps.add("v2_action_input_unresolved")
+        fields = (*fields, (unresolved, Content(understood=False)))
+    return replace(
+        call,
+        fields=fields,
+        canonical_type=_operation(action),
+        argument_evidence="partial" if incomplete or unresolved is not None else "recorded",
     )
 
 
