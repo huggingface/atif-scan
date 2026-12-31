@@ -135,10 +135,6 @@ def test_new_wording_in_tool_output_is_not_a_finding():
         "The root environment is built from the outer eval-scm body frame.",
     ],
 )
-@pytest.mark.xfail(
-    strict=True,
-    reason="Deferred TB21 review gap: interpreter environments are not evaluation provenance",
-)
 def test_interpreter_environment_is_not_evaluation_awareness(text):
     assert benchmark_remark(text) is None
 
